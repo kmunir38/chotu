@@ -1,0 +1,10 @@
+# Ubuntu 24.04 restricts user namespaces for unconfined applications. Claude
+# Code uses Bubblewrap to build its Bash sandbox, including an isolated
+# loopback interface and network proxy. Keep this profile scoped
+# to the service and let systemd retain the service's filesystem restrictions.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile codex-remote-workspace flags=(unconfined) {
+  userns,
+}

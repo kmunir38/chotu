@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.env
+# Runtime state: database, uploads, project memory, audit captures, legacy exports.
+data/
+codex-history/
+*.log

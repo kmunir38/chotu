@@ -1,0 +1,25 @@
+# Security model
+
+Chotu (formerly Codex Remote Workspace) is an Internet-facing control plane over a powerful local coding agent (Claude Code, through the Claude Agent SDK). Treat compromise of the web account as compromise of every configured project writable by the service account. It is designed for one trusted operator, not mutually untrusted tenants.
+
+## Trust boundaries
+
+Nginx is the TLS and public-network boundary. Node listeners remain on `127.0.0.1`; each Claude Code child has no network listener and communicates only over inherited stdio. The service refuses to run as root. The browser can select registered projects or create a new project using a name and validated slug. Project roots are realpath checked against `ALLOWED_PROJECT_ROOTS` at registration and before every turn. Claude works directly in the selected project directory in `default` permission mode with filesystem settings, hooks, plugins, and MCP servers disabled. Every tool call that is not pre-authorized is sent to the browser for review; the only server-side allow is reading a realpath-verified upload that belongs to the same conversation, and each one is audited. "Allow for this conversation" adds only session-scoped allow rules and never changes the permission mode or writes settings files. Bash runs in Claude Code's Bubblewrap sandbox: writes are limited to the project, credentials, application state, and other conversations' uploads are unreadable, and each network host needs approval. If the sandbox cannot start, commands fail rather than run unsandboxed. Approvals are correlated to the live Claude child, conversation, and turn, and expire on interrupt, turn end, and restart. Conversations from the earlier Codex deployment are read-only and are never resumed by Claude.
+
+Sessions are random opaque tokens stored only as HMAC hashes, with HttpOnly, Secure, SameSite=Strict cookies in production. State-changing APIs require the per-session CSRF token. TOTP secrets use AES-256-GCM; a TOTP counter cannot be replayed, recovery codes are peppered hashes and single-use, and enabling TOTP invalidates other sessions. Login throttling exists in Node and at Nginx.
+
+Uploads have capped sizes and aggregate conversation limits, random server filenames, restricted extensions, signature or UTF-8/content validation, and realpath/symlink checks before agent or browser access. Uploaded files are data only and are never executed. Their content endpoint is authenticated, verifies conversation ownership and the stored realpath, and serves files inline with restrictive content headers. There is no generic command endpoint or application-managed preview runner; build, deploy, Git, and merge requests use the ordinary Claude prompt and approval path.
+
+## Remaining risks
+
+- This is a single-user application and has no tenant isolation. Unix permissions remain a critical boundary.
+- Approved Claude commands execute as the service account inside the Bash sandbox. Approving a command still lets it do anything inside the project, and approving a network host lets sandboxed commands reach it. `CLAUDE_BASH_SANDBOX=off` removes the confinement. The optional full-access drop-in (sandbox off, critical-only approvals, sudo enabled) makes authenticated web access equivalent to root on the host; use it only on a private server you alone control, and keep TOTP required. Its automatic approvals are pattern-based and can be evaded by a disguised command, for example one planted in project files or a fetched web page.
+- The Read, Edit, and Write tools are governed by Claude Code's permission system rather than the Bash sandbox: reads outside the project prompt for approval, and deny rules block credentials and application state even if approved.
+- Enforce an EC2 security group/firewall that exposes only SSH, HTTP, and HTTPS; never expose the Node listener.
+- In-memory login throttling resets on restart; Nginx provides the outer rate boundary. Distributed deployments would require a shared limiter.
+- Attachment previews display authenticated project inputs inside a same-origin modal. The endpoint uses `nosniff`, a restrictive CSP, and attachment ownership checks; review highly untrusted files in a separate browser profile.
+- Availability on a 1 GB host is finite. Body/output caps, systemd memory limits, and SSE limits reduce but cannot eliminate resource exhaustion.
+
+## Secrets and incident response
+
+Never expose `.env`, `/etc/codex-remote-workspace.env`, the database, upload directory, project files, `~/.claude`, `~/.claude.json`, or `~/.codex`. Logs intentionally omit request bodies, cookies, credentials, Claude stderr, and private file contents. On suspected compromise: stop the service, revoke Claude (and any remaining Codex) authentication, rotate session/encryption/password credentials, invalidate sessions in SQLite, inspect audit records and project Git histories, then rebuild from a trusted copy. Report security issues privately to the administrator; do not include secrets or private source in reports.
