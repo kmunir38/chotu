@@ -17,6 +17,8 @@ describe("critical-only approval policy", () => {
   it("sends critical commands to the user", () => {
     expect(bash("sudo systemctl restart nginx")).toMatch("elevated privileges");
     expect(bash("cd x && sudo -n true")).toMatch("elevated privileges");
+    expect(bash("bash -lc 'sudo apt-get update'")).toMatch("elevated privileges");
+    expect(bash("echo pseudo-terminal")).toBeNull();
     expect(bash("reboot")).toMatch("reboot");
     expect(bash("systemctl restart codex-remote-workspace")).toMatch("workspace service");
     expect(bash("pkill node")).toMatch("by name");

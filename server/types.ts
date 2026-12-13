@@ -16,8 +16,10 @@ export type AgentProvider = "claude" | "codex";
 export type Conversation = {
   id: string;
   projectId: string;
-  /** `codex` conversations predate the Claude migration and are read-only. */
+  /** The provider whose session or thread holds this conversation's history. */
   provider: AgentProvider;
+  /** Set when the provider is not the active one, or for Codex conversations from before the Claude migration. */
+  readOnly: boolean;
   codexThreadId: string | null;
   /** Owned by the project account: every turn runs confined to the project on the locked model. */
   restricted: boolean;
@@ -38,7 +40,7 @@ export type Conversation = {
   updatedAt: string;
 };
 
-/** A model returned by Claude's initialization response. `default` effort lets Claude choose. */
+/** A model the active provider reported (Claude's initialization response or Codex's `model/list`). `default` effort lets the agent choose. */
 export type AgentModel = {
   id: string;
   model: string;

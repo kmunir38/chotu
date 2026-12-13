@@ -1,30 +1,30 @@
 # Chotu
 
-**A self-hosted web workspace for running Claude Code on your own server, from any browser, including your phone. You approve every risky action.**
+**A self-hosted web workspace for running Claude Code or OpenAI Codex on your own server, from any browser, including your phone. You approve every risky action.**
 
-Chotu runs on a small Linux server next to your projects. Open it in a browser, pick a project, and give Claude a task. Claude's text, commands, and file changes stream in live. When Claude wants to run a command or edit a file, an approval card appears and nothing runs until you allow it. You can close the tab, come back later from another device, and the conversation is still there.
+Chotu runs on a small Linux server next to your projects. Open it in a browser, pick a project, and give the agent a task. Its text, commands, and file changes stream in live. When the agent wants to run a command or edit a file, an approval card appears and nothing runs until you allow it. You can close the tab, come back later from another device, and the conversation is still there.
 
 It is built for one operator on a modest host. A 1 GB VPS is enough: one Node process, Node's built-in SQLite, Server-Sent Events, and no Docker, Redis, or job queue.
 
-> Chotu was previously named *Codex Remote Workspace* and drove the OpenAI Codex CLI. It now drives Claude Code through the [Claude Agent SDK](https://docs.claude.com/en/api/agent-sdk/overview). Some service, path, and database names still use `codex` so that existing deployments keep working.
+> Chotu drives [Claude Code](https://docs.claude.com/en/api/agent-sdk/overview) through the Claude Agent SDK (the default) or the [OpenAI Codex CLI](https://developers.openai.com/codex) through `codex app-server`; the operator picks one with `AGENT_PROVIDER` (see [Choosing the agent](#choosing-the-agent-claude-or-codex)). It was previously named *Codex Remote Workspace*, so some service, path, and database names still use `codex` to keep existing deployments working.
 
 ### Why
 
 - **Long tasks run on the server.** Closing a laptop lid or losing mobile signal does not stop the work.
-- **You stay in control from anywhere.** Every command, file edit, and network host Claude asks about is approved or declined in the browser. Claude's questions are answered there too.
-- **It fails closed.** Bash runs in Claude Code's Bubblewrap sandbox with project-only writes and no access to credentials. If the sandbox cannot start, commands fail instead of running unconfined.
-- **No arbitrary command endpoint.** The web API accepts no shell, deploy, or exec requests. Builds, tests, Git, and deploys are things you ask Claude to do, and they go through the same approvals.
+- **You stay in control from anywhere.** Every command, file edit, and network host the agent asks about is approved or declined in the browser. Its questions are answered there too.
+- **It fails closed.** Commands run in a Bubblewrap sandbox with project-only writes and no access to credentials. Approving a command never lifts the sandbox. If the sandbox cannot start, commands fail instead of running unconfined.
+- **No arbitrary command endpoint.** The web API accepts no shell, deploy, or exec requests. Builds, tests, Git, and deploys are things you ask the agent to do, and they go through the same approvals.
 
 ### How it works
 
 ```
-Browser ──HTTPS──► Nginx ──► Express (127.0.0.1) ──stdio──► Claude Code child (one per turn)
+Browser ──HTTPS──► Nginx ──► Express (127.0.0.1) ──stdio──► Claude Code or `codex app-server` child (one per turn)
    ▲                             │
    └────────── SSE events ◄──────┤  SQLite: users, sessions, projects, approvals, audit log
-                                 └─ Claude transcripts stay in ~/.claude (canonical history)
+                                 └─ Transcripts stay with the agent (~/.claude, or Codex's CODEX_HOME)
 ```
 
-Each turn runs one supervised Claude Code child through the Agent SDK's streaming `query()`. Tool permission requests are routed through `canUseTool` to the browser. The child has no network listener, and application secrets are stripped from its environment.
+Each turn runs one supervised agent child over private stdio: Claude Code through the Agent SDK's streaming `query()`, or Codex through its app-server JSON-RPC protocol. Both sit behind one provider-neutral driver (`server/agent/driver.ts`), so approvals, policy, project memory, and the browser feed are the same for either. The child has no network listener, and application secrets are stripped from its environment.
 
 ### Quick start (local)
 
@@ -37,7 +37,7 @@ npm run auth:hash -- 'a-long-unique-password'   # put the output in APP_PASSWORD
 openssl rand -base64 48                         # SESSION_SECRET
 openssl rand -base64 48                         # APP_ENCRYPTION_KEY
 mkdir -p ~/chotu-projects/hello                 # set ALLOWED_PROJECT_ROOTS and PROJECTS_JSON to this
-claude                                          # run /login once, then exit
+claude                                          # run /login once, then exit (or see "Choosing the agent" for Codex)
 npm run dev                                     # http://127.0.0.1:4310
 ```
 
@@ -49,10 +49,10 @@ For local development, set `NODE_ENV=development` in `.env` (production cookies 
 - Optional or required TOTP enrollment compatible with Google/Microsoft Authenticator, QR setup, and ten one-time recovery codes.
 - SQLite registry for projects, conversations, Claude session IDs (and legacy Codex thread IDs), model/effort choices, approvals, task state, attachment metadata, users, sessions, and audit records.
 - Realpath-enforced project roots. A browser-provided path is never used until the backend resolves it and verifies it is within `ALLOWED_PROJECT_ROOTS`.
-- Live Claude model and effort discovery from the Agent SDK's initialization response.
-- Claude plan usage (5-hour and 7-day windows, reset times, limit state) as reported by Claude Code with each request. Nothing is shown until Claude reports it, and Codex quota is never displayed.
-- New/resumed project-scoped Claude sessions, turns, interrupts, active-turn steering, a durable per-project follow-up queue, canonical history read from Claude's transcript, and SSE streaming for agent text, commands, file changes, errors, and lifecycle events.
-- Read-only history for pre-migration Codex conversations (from a one-time export) and an explicit "Continue with Claude" handoff.
+- Live model and effort discovery from the active agent (the Agent SDK's initialization response, or Codex's `model/list`).
+- Plan usage (5-hour and 7-day windows, reset times, limit state) as the active agent reports it, labelled with that agent. Nothing is shown until it reports.
+- New/resumed project-scoped sessions (Claude) or threads (Codex), turns, interrupts, active-turn steering, a durable per-project follow-up queue, canonical history read from the agent's own transcript, and SSE streaming for agent text, commands, file changes, errors, and lifecycle events.
+- Read-only history for the inactive provider's conversations and for pre-migration Codex conversations (from a one-time export), with an explicit "Continue with …" handoff to the active agent.
 - Application-owned Markdown project memory, automatic context loading on each task, context-pressure status, and idempotent fresh-conversation handoffs.
 - Stable project/conversation routes, reload-safe text and uploaded-attachment drafts, archive/restore, searchable and pinned conversations, a global approval inbox, and bounded transcript/sidebar rendering.
 - Claude runs in `default` permission mode with isolated settings: every tool call that is not pre-authorized is reviewed in the browser (Allow once, Allow for this conversation, or Decline), and Claude's questions are answered there. Bash runs inside Claude Code's Bubblewrap sandbox (project-only writes, no credential or application-state reads, per-host network approval) and fails closed if the sandbox cannot start.
@@ -63,8 +63,9 @@ This implementation was built and live-tested against `@anthropic-ai/claude-agen
 ## Requirements
 
 - Node.js 22.5 or newer (SQLite uses the built-in `node:sqlite` module).
-- Claude Code authentication for the service account: sign in once with `claude` (claude.ai account) as that user, or set `ANTHROPIC_API_KEY` in the service environment. The SDK ships its own Claude Code binary; `CLAUDE_BINARY` can point at another one.
-- `bubblewrap` and `socat` for the Bash sandbox, plus the included AppArmor profile on Ubuntu 24.04+.
+- For Claude (default): Claude Code authentication for the service account. Sign in once with `claude` (claude.ai account) as that user, or set `ANTHROPIC_API_KEY` in the service environment. The SDK ships its own Claude Code binary; `CLAUDE_BINARY` can point at another one.
+- For Codex: the Codex CLI (`codex`, built and tested against 0.155) signed in for the service's own `CODEX_HOME`; see [Choosing the agent](#choosing-the-agent-claude-or-codex).
+- `bubblewrap` and `socat` for the sandbox, plus the included AppArmor profile on Ubuntu 24.04+. Both agents use Bubblewrap.
 - Existing project directories beneath one or more explicitly configured roots.
 - TLS at the reverse proxy for any non-local use. Keep the Node listener on loopback unless the network boundary is separately secured.
 
@@ -87,17 +88,41 @@ PROJECTS_JSON=[{"slug":"site","displayName":"Site","rootPath":"/srv/codex/projec
 
 Registered directories and allowed roots must already exist. Startup fails closed for invalid JSON, missing paths, relative paths, and symlink/path escapes. Configured projects omitted from `PROJECTS_JSON` are disabled; projects created with **New project** persist across restarts. Project command configuration cannot be changed through the browser API.
 
-Claude settings:
+Agent settings (the `CLAUDE_` names predate Codex support and apply to whichever agent is active):
 
 - `CLAUDE_BASH_SANDBOX` — `required` (default) or `off`. `off` keeps approvals but lets approved commands run with the service account's full permissions; use it only on a disposable host.
 - `CLAUDE_ALLOWED_DOMAINS` — comma-separated hosts that sandboxed commands may reach without a per-host prompt (for example `registry.npmjs.org`). Empty by default.
-- `CLAUDE_MAX_CONCURRENT_TURNS` — Claude children running at once across projects (default 1, maximum 4). Each uses about 200 MB.
+- `CLAUDE_MAX_CONCURRENT_TURNS` — agent children running at once across projects (default 1, maximum 4). A Claude child uses about 200 MB.
 - `LEGACY_CODEX_HISTORY_DIR` — where exported Codex transcripts are read from (default `codex-history` beside the database).
 
-- `CLAUDE_COMMAND_APPROVAL` — `all` (default) sends every tool call Claude Code asks about to the browser; `critical` approves routine calls on the server (audited as `agent.tool_auto_approved`) and asks only for the actions listed in `server/claude/policy.ts`.
+- `CLAUDE_COMMAND_APPROVAL` — `all` (default) sends every tool call the agent asks about to the browser; `critical` approves routine calls on the server (audited as `agent.tool_auto_approved`) and asks only for the actions listed in `server/claude/policy.ts`.
 - `CLAUDE_HOST_ACCESS` — `project` (default) or `full`. Full lets commands use sudo and change files anywhere, with only the most destructive actions still asking.
 
 For a private server you fully control, `deploy/systemd/codex-remote-workspace.full-access.conf` sets all three (sandbox off, critical-only approvals, full host access) and removes the systemd fences that block sudo. Anyone who signs in then effectively has root on the host. Install it with `sudo install -m 644 deploy/systemd/codex-remote-workspace.full-access.conf /etc/systemd/system/codex-remote-workspace.service.d/full-access.conf`, then `daemon-reload` and restart; delete it to return to the sandboxed default. `CODEX_SANDBOX_MODE` is ignored.
+
+### Choosing the agent (Claude or Codex)
+
+`AGENT_PROVIDER` selects the agent that runs turns: `claude` (default) or `codex`. Only one is active at a time. Conversations that ran on the other provider stay readable but are read-only, and **Continue with …** carries their saved handoff and project knowledge into a new conversation on the active one. Codex conversations from before the move to Claude stay read-only in either mode and are served from their export.
+
+To use Codex:
+
+```bash
+npm install -g @openai/codex      # or any install that puts `codex` on the service's PATH
+sudo -u ubuntu env CODEX_HOME=/var/lib/codex-remote/codex-home codex login --device-auth
+```
+
+Then set `AGENT_PROVIDER=codex` and restart. Related settings:
+
+- `CODEX_BINARY` — the `codex` executable (default: `codex` on `PATH`).
+- `CODEX_HOME_DIR` — the service's own `CODEX_HOME` (default `codex-home` beside the database). It holds the service's Codex login and threads and is kept separate from your personal `~/.codex`, so your own Codex configuration, trusted projects, and MCP servers never apply to Chotu. Sign in for exactly this directory, as above. It is unreadable from sandboxed commands like the rest of the application state.
+- `PROJECT_ACCOUNT_MODEL` / `PROJECT_ACCOUNT_EFFORT` — with Codex they default to Codex's default model and effort; set a Codex model ID to lock another one.
+
+How Chotu runs Codex, and how it differs from Claude:
+
+- Every turn uses Codex's `untrusted` approval policy with approvals reviewed by you (never Codex's auto-reviewer), so every command and patch goes to the browser, or through the server's critical-only policy when `CLAUDE_COMMAND_APPROVAL=critical`. Questions Codex asks appear as question cards.
+- With the sandbox on, commands run under a Codex permission profile equivalent to Claude's: writes only inside the project (including `.git` and `.codex`) and temporary directories; credentials, application state, and other conversations' uploads unreadable; network limited to `CLAUDE_ALLOWED_DOMAINS` (other hosts are blocked rather than prompted). Requests to widen the sandbox are declined automatically, and an approved escalation still runs inside it.
+- ChatGPT apps and plugins (MCP tools), hooks, browser and computer use, sub-agents, background terminals, goals, memories, and image generation are disabled. The project is marked untrusted, so a `.codex/config.toml` or rules file a turn writes is never loaded.
+- "Allow for this conversation" is not offered for Codex approvals. Codex keeps only commands that ran in its history, so declined or sandbox-blocked commands disappear from a reloaded conversation.
 
 Authenticator enrollment is required by default. Set `REQUIRE_TOTP=false` to allow password-only access. With it disabled, an authenticated user can still enroll from the TOTP endpoints; the initial shell currently launches forced enrollment only when it is required.
 
@@ -143,6 +168,8 @@ sudo systemd-run --wait --pipe --collect -p User=ubuntu -p WorkingDirectory=$PWD
 
 It signs in through Express, uploads a file, streams a turn over SSE, declines a Bash approval, approves a long sandboxed command, and interrupts it.
 
+The real Codex end-to-end test (`test/codex-e2e.test.ts`) copies a signed-in Codex login (`CODEX_E2E_AUTH`, default `~/.codex/auth.json`) into a temporary `CODEX_HOME` that it deletes afterwards. Run it the same way with `-E PATH=/usr/local/bin:/usr/bin:/bin -E CODEX_E2E=1`. It also checks that approved commands stay confined (credentials and protected files unreadable, network closed even after an approved escalation) and that a planted `.codex/config.toml` or rules file is ignored.
+
 `test/claude-restricted-e2e.test.ts` checks a project-account turn under full host access. Run it the same way but with the full-access unit's fences (drop `NoNewPrivileges`, `PrivateTmp`, and `ProtectSystem`): the forced sandbox must hide the other project and block sudo.
 
 ## API map
@@ -153,7 +180,7 @@ It signs in through Express, uploads a file, streams a turn over SSE, declines a
 - `GET|POST /api/conversations`, plus `resume`, paginated `history`, idempotent `messages`, `steer`, durable `queue`, `interrupt`, archive/restore, and fresh continuation
 - `GET /api/projects/:id/knowledge`; `GET /api/system/status`
 - `GET /api/events` (SSE)
-- `GET /api/models`, `GET /api/quota` (Claude plan usage)
+- `GET /api/models` (with the active `provider`), `GET /api/quota` (the active agent's plan usage)
 - `GET /api/approvals`, `POST /api/approvals/:id/decision`
 - `GET|POST /api/conversations/:id/attachments`, plus authenticated attachment content
 - `GET /api/audit`; `GET /health/live`; `GET /health/ready` (agent readiness and storage admission state)
@@ -164,7 +191,7 @@ Attachments allow up to 100 MB per file (104,857,600 bytes) and 200 MB total per
 
 ## Direct project workflow and knowledge
 
-Every turn uses the selected project's server-verified root directory. Claude edits that directory directly; the application does not create temporary clones, worktrees, review branches, or merge steps. Ask for builds, tests, deployments, commits, branch operations, or merges in the normal prompt box. Those commands remain governed by the Bash sandbox and explicit approval requests. The browser never receives an arbitrary command endpoint.
+Every turn uses the selected project's server-verified root directory. The agent edits that directory directly; the application does not create temporary clones, worktrees, review branches, or merge steps. Ask for builds, tests, deployments, commits, branch operations, or merges in the normal prompt box. Those commands remain governed by the Bash sandbox and explicit approval requests. The browser never receives an arbitrary command endpoint.
 
 New projects are clean directories. The service creates an `AGENTS.md` policy at each allowed workspace root and initializes `.codex/INDEX.md`, `PROJECT.md`, `STATE.md`, `DECISIONS.md`, run journals, and handoffs in each project. It updates the run journal for every prompt and lifecycle change, mirrors canonical application memory into the project, redacts common secret patterns, and appends a bounded context packet to Claude's system prompt on every turn. The project directory keeps the `.codex/` name for this memory. **Project knowledge** is read-only in the browser. `CONTEXT_HANDOFF_PERCENT` controls the warning for a saved fresh-conversation handoff; Claude's automatic compaction remains enabled.
 
@@ -265,7 +292,7 @@ sudo -u ubuntu sqlite3 /var/lib/codex-remote/codex-remote.sqlite ".backup '/secu
 sudo install -m 600 /etc/codex-remote-workspace.env /secure-backup/codex-remote-workspace.env
 ```
 
-Store backups encrypted with access controls at least as strict as the server. Claude transcripts live under `~/.claude/projects` and exported Codex history under `codex-history` beside the database; include both if you want conversation history to survive a rebuild. Do not automatically copy `~/.claude/.credentials.json`, `~/.codex`, or other OAuth credentials; re-authenticate on restore. Uploads and project-local `.codex` knowledge files are optional private working data, not part of the minimal metadata backup. See [SECURITY.md](SECURITY.md) for the full trust model and remaining risks.
+Store backups encrypted with access controls at least as strict as the server. Claude transcripts live under `~/.claude/projects`, live Codex threads under `codex-home/sessions` beside the database, and exported Codex history under `codex-history`; include them if you want conversation history to survive a rebuild. Do not automatically copy `~/.claude/.credentials.json`, `~/.codex`, `codex-home/auth.json`, or other OAuth credentials; re-authenticate on restore. Uploads and project-local `.codex` knowledge files are optional private working data, not part of the minimal metadata backup. See [SECURITY.md](SECURITY.md) for the full trust model and remaining risks.
 
 ## Contributing
 

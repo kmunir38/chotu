@@ -399,11 +399,12 @@ it("keeps Codex conversations read-only, serves their exported history, and hand
   expect(history.thread.turns[0].items[0].content).toContainEqual(expect.objectContaining({ type: "attachment", id: "legacy-file" }));
   expect((await workspace.history(id, history.nextCursor) as any).thread.turns.map((turn: { id: string }) => turn.id)).toEqual(Array.from({ length: 10 }, (_, index) => `codex-turn-${index}`));
 
+  expect(workspace.getConversation(id)).toMatchObject({ provider: "codex", readOnly: true });
   await expect(workspace.sendMessage(id, "Keep going on Codex")).rejects.toThrow("read-only");
   expect(fake.runs).toHaveLength(0);
   expect(db.get("SELECT codex_thread_id FROM conversations WHERE id=?", id)).toEqual({ codex_thread_id: "codex-thread-1" });
   const continued = await workspace.continueInNewConversation(id, "legacy-continuation");
-  expect(continued.conversation).toMatchObject({ provider: "claude", model: "default", reasoningEffort: "default", predecessorConversationId: id, codexThreadId: null });
+  expect(continued.conversation).toMatchObject({ provider: "claude", readOnly: false, model: "default", reasoningEffort: "default", predecessorConversationId: id, codexThreadId: null });
   await workspace.sendMessage(continued.conversation.id, "Continue with Claude");
   expect((fake.last.options.systemPrompt as { append: string }).append).toContain("Conversation handoff");
   await idle(workspace, continued.conversation.id);

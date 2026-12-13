@@ -35,16 +35,20 @@ it("adds Claude metadata without overwriting Codex thread IDs", async () => {
   db.close();
   // Recreate the pre-migration schema.
   const legacy = new DatabaseSync(filename);
-  legacy.exec("DROP INDEX conversations_claude_session_idx; ALTER TABLE conversations DROP COLUMN claude_session_id; ALTER TABLE conversations DROP COLUMN provider; UPDATE conversations SET model='gpt-model',reasoning_effort='high'");
+  legacy.exec("DROP INDEX conversations_claude_session_idx; ALTER TABLE conversations DROP COLUMN claude_session_id; ALTER TABLE conversations DROP COLUMN provider; ALTER TABLE conversations DROP COLUMN legacy; UPDATE conversations SET model='gpt-model',reasoning_effort='high'");
   legacy.close();
   db = new AppDatabase(filename);
   expect(db.get("SELECT provider,codex_thread_id,model,reasoning_effort,claude_session_id FROM conversations WHERE id='with-thread'")).toEqual({ provider: "codex", codex_thread_id: "thread-1", model: "gpt-model", reasoning_effort: "high", claude_session_id: null });
   expect(db.get("SELECT provider,codex_thread_id,model,reasoning_effort FROM conversations WHERE id='never-started'")).toEqual({ provider: "claude", codex_thread_id: null, model: null, reasoning_effort: null });
+  // Codex conversations from before the migration are marked legacy: they stay read-only even when Codex is the active provider.
+  expect(db.all("SELECT id,legacy FROM conversations ORDER BY id")).toEqual([{ id: "never-started", legacy: 0 }, { id: "with-thread", legacy: 1 }]);
+  db.run("INSERT INTO conversations (id,project_id,provider,codex_thread_id,title,status,created_at,updated_at) VALUES ('live-codex','project','codex','thread-2','Live Codex chat','idle','now','now')");
   db.run("UPDATE conversations SET claude_session_id='s1' WHERE id='never-started'");
   expect(() => db.run("UPDATE conversations SET claude_session_id='s1' WHERE id='with-thread'")).toThrow();
   db.close();
   // Re-running migrations is a no-op and never flips a later Claude conversation back.
   db = new AppDatabase(filename);
   expect(db.get<{ provider: string }>("SELECT provider FROM conversations WHERE id='never-started'")?.provider).toBe("claude");
+  expect(db.get("SELECT legacy FROM conversations WHERE id='live-codex'")).toEqual({ legacy: 0 });
   db.close();
 });

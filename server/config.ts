@@ -6,6 +6,8 @@ export type ClaudeCommandApproval = "all" | "critical";
 /** `full`: commands may use sudo and change the host (requires the full-access systemd drop-in). */
 export type ClaudeHostAccess = "project" | "full";
 /** A second sign-in limited to one project: fixed password, no authenticator, one locked model and effort. Its turns always run confined. */
+/** The coding agent that runs new turns. Conversations from the other provider stay readable but read-only. */
+export type AgentProviderSetting = "claude" | "codex";
 export type ProjectAccount = { username: string; password?: string; passwordHash?: string; projectSlug: string; model: string; effort: string };
 
 export type AppConfig = {
@@ -26,7 +28,11 @@ export type AppConfig = {
   maxUploadBytes: number;
   contextHandoffPercent?: number;
   minFreeDiskBytes?: number;
+  agentProvider: AgentProviderSetting;
   claudeExecutable?: string;
+  codexExecutable: string;
+  /** The service's own `CODEX_HOME`, separate from the account's personal `~/.codex`. */
+  codexHome: string;
   claudeBashSandbox: ClaudeBashSandbox;
   claudeCommandApproval: ClaudeCommandApproval;
   claudeHostAccess: ClaudeHostAccess;
@@ -67,7 +73,14 @@ function domainList(value: string | undefined): string[] {
   return domains;
 }
 
-function projectAccount(env: NodeJS.ProcessEnv, adminUsername: string): ProjectAccount | undefined {
+function agentProvider(value: string | undefined): AgentProviderSetting {
+  const provider = (value ?? "claude").trim().toLowerCase() || "claude";
+  if (provider !== "claude" && provider !== "codex") throw new Error("AGENT_PROVIDER must be claude or codex");
+  return provider;
+}
+
+/** Without explicit settings, a Claude project account uses Opus at maximum effort and a Codex one uses Codex's default model and effort. */
+function projectAccount(env: NodeJS.ProcessEnv, adminUsername: string, provider: AgentProviderSetting): ProjectAccount | undefined {
   const username = env.PROJECT_ACCOUNT_USERNAME?.trim();
   if (!username) return undefined;
   const password = env.PROJECT_ACCOUNT_PASSWORD || undefined;
@@ -77,7 +90,7 @@ function projectAccount(env: NodeJS.ProcessEnv, adminUsername: string): ProjectA
   if (!passwordHash && (!password || password.length < 16)) throw new Error("Set PROJECT_ACCOUNT_PASSWORD_HASH, or a PROJECT_ACCOUNT_PASSWORD of at least 16 characters");
   if (passwordHash && !passwordHash.startsWith("scrypt$")) throw new Error("PROJECT_ACCOUNT_PASSWORD_HASH has an unsupported format; generate it with npm run auth:hash");
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(projectSlug)) throw new Error("PROJECT_ACCOUNT_PROJECT must be a project slug");
-  return { username, password, passwordHash, projectSlug, model: env.PROJECT_ACCOUNT_MODEL?.trim() || "opus", effort: env.PROJECT_ACCOUNT_EFFORT?.trim() || "max" };
+  return { username, password, passwordHash, projectSlug, model: env.PROJECT_ACCOUNT_MODEL?.trim() || (provider === "claude" ? "opus" : ""), effort: env.PROJECT_ACCOUNT_EFFORT?.trim() || (provider === "claude" ? "max" : "default") };
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -98,7 +111,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
 
   const databasePath = path.resolve(env.DATABASE_PATH ?? "./data/codex-remote.sqlite");
   const claudeExecutable = env.CLAUDE_BINARY?.trim() ? path.resolve(env.CLAUDE_BINARY.trim()) : undefined;
+  const codexBinary = env.CODEX_BINARY?.trim() || "codex";
   const adminUsername = env.ADMIN_USERNAME?.trim() || "admin";
+  const provider = agentProvider(env.AGENT_PROVIDER);
 
   return {
     host,
@@ -118,7 +133,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxUploadBytes,
     contextHandoffPercent: Math.min(95, Math.max(50, positiveNumber(env.CONTEXT_HANDOFF_PERCENT, 80))),
     minFreeDiskBytes: positiveNumber(env.MIN_FREE_DISK_BYTES, 512 * 1024 * 1024),
+    agentProvider: provider,
     claudeExecutable,
+    // A bare name is looked up on PATH; anything with a slash is resolved like CLAUDE_BINARY.
+    codexExecutable: codexBinary.includes("/") ? path.resolve(codexBinary) : codexBinary,
+    codexHome: path.resolve(env.CODEX_HOME_DIR ?? path.join(path.dirname(databasePath), "codex-home")),
     claudeBashSandbox: claudeBashSandbox(env.CLAUDE_BASH_SANDBOX),
     claudeCommandApproval: commandApproval(env.CLAUDE_COMMAND_APPROVAL),
     claudeHostAccess: hostAccess(env.CLAUDE_HOST_ACCESS),
@@ -127,6 +146,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     legacyHistoryDir: path.resolve(env.LEGACY_CODEX_HISTORY_DIR ?? path.join(path.dirname(databasePath), "codex-history")),
     allowedProjectRoots: roots,
     projectsJson: env.PROJECTS_JSON ?? "[]",
-    projectAccount: projectAccount(env, adminUsername),
+    projectAccount: projectAccount(env, adminUsername, provider),
   };
 }

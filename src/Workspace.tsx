@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { api, type Approval, type Attachment, type Conversation, type Model, type Project, type ProjectKnowledge, type QueuedMessage, type Quota, type Session } from "./api";
+import { api, type AgentProvider, type Approval, type Attachment, type Conversation, type Model, type Project, type ProjectKnowledge, type QueuedMessage, type Quota, type Session } from "./api";
 import { ApprovalCard } from "./ApprovalCard";
 import { mergeHistory, updateFeed, type Feed, type FeedAttachment } from "./feed";
 import { Markdown } from "./Markdown";
@@ -46,6 +46,7 @@ export function Workspace({ session, logout }: { session: Session; logout: () =>
   const [model, setModel] = useState(localStorage.getItem("claude-model") ?? "");
   const [effort, setEffort] = useState(localStorage.getItem("claude-effort") ?? "");
   const [quota, setQuota] = useState<Quota | null>(null);
+  const [provider, setProvider] = useState<AgentProvider>("claude");
   const [feed, setFeed] = useState<Feed[]>([]);
   const [visibleFeedCount, setVisibleFeedCount] = useState(240);
   const [approvals, setApprovals] = useState<Approval[]>([]);
@@ -173,12 +174,16 @@ export function Workspace({ session, logout }: { session: Session; logout: () =>
       setProjectId(wanted);
       selectionRef.current.projectId = wanted;
     }).catch(problem => setError(problem.message));
-    void api<{ models: Model[] }>("/api/models").then(result => {
+    void api<{ models: Model[]; provider?: AgentProvider }>("/api/models").then(result => {
+      const active = result.provider ?? "claude";
+      setProvider(active);
       setModels(result.models);
-      const pick = result.models.find(item => item.model === model) ?? result.models.find(item => item.isDefault) ?? result.models[0];
+      // Model choices are remembered per provider; a model from the other provider is never sent.
+      const savedModel = localStorage.getItem(`${active}-model`) ?? "", savedEffort = localStorage.getItem(`${active}-effort`) ?? "";
+      const pick = result.models.find(item => item.model === savedModel) ?? result.models.find(item => item.isDefault) ?? result.models[0];
       if (pick) {
         setModel(pick.model);
-        setEffort(pick.supportedReasoningEfforts.some(item => item.reasoningEffort === effort) ? effort : pick.defaultReasoningEffort);
+        setEffort(pick.supportedReasoningEfforts.some(item => item.reasoningEffort === savedEffort) ? savedEffort : pick.defaultReasoningEffort);
       }
     }).catch(problem => setError(problem.message));
     void refreshQuota();
@@ -214,9 +219,9 @@ export function Workspace({ session, logout }: { session: Session; logout: () =>
   }, []);
 
   useEffect(() => {
-    if (model) localStorage.setItem("claude-model", model);
-    if (effort) localStorage.setItem("claude-effort", effort);
-  }, [model, effort]);
+    if (model) localStorage.setItem(`${provider}-model`, model);
+    if (effort) localStorage.setItem(`${provider}-effort`, effort);
+  }, [model, effort, provider]);
 
   useEffect(() => {
     if (!projectId) return;
@@ -575,14 +580,15 @@ export function Workspace({ session, logout }: { session: Session; logout: () =>
   }, [archived, conversationSearch, conversations, pins]);
   const shownConversations = visibleConversations.slice(0, sidebarLimit);
   const shownFeed = feed.slice(-visibleFeedCount);
-  const contextWarning = conversation && conversation.provider === "claude" && ["approaching", "compacted", "exceeded"].includes(conversation.contextState);
-  const legacy = conversation?.provider === "codex";
-  const agentName = legacy ? "Codex" : "Claude";
+  const contextWarning = conversation && !conversation.readOnly && ["approaching", "compacted", "exceeded"].includes(conversation.contextState);
+  const legacy = Boolean(conversation?.readOnly);
+  const activeName = providerName(provider);
+  const agentName = conversation ? providerName(conversation.provider) : activeName;
 
   return <div className={`app-shell ${collapsed ? "sidebar-collapsed" : ""}`}>
     {attachmentView && <AttachmentDialog attachment={attachmentView} close={() => setAttachmentView(null)} />}
     {knowledgeOpen && knowledge && <KnowledgeDialog knowledge={knowledge} selected={knowledgeFile} select={setKnowledgeFile} close={() => setKnowledgeOpen(false)} />}
-    {attentionOpen && <AttentionDialog approvals={approvals} decide={decide} close={() => setAttentionOpen(false)} />}
+    {attentionOpen && <AttentionDialog approvals={approvals} decide={decide} agentName={providerName(provider)} close={() => setAttentionOpen(false)} />}
     {auditOpen && <AuditDialog records={auditRecords} close={() => setAuditOpen(false)} />}
     {newProjectOpen && <NewProject close={() => setNewProjectOpen(false)} created={created => { setProjects(current => [...current, created]); setNewProjectOpen(false); selectProject(created.id); }} />}
     <header>
@@ -611,17 +617,17 @@ export function Workspace({ session, logout }: { session: Session; logout: () =>
     </aside>
     <main className="workspace">
       <div className="toolbar">
-        <div><h2>{conversation?.title ?? (archived ? "Archived conversations" : "Select a conversation")}</h2><span>{project ? `${project.displayName} · ${conversation?.activeTurnId ? "Claude is working" : legacy ? "Codex history · read-only" : conversation ? `Memory revision ${conversation.memoryRevision}` : "Ready"}` : "Choose a project to begin"}</span></div>
-        <div className="toolbar-actions">{conversation && <button className="secondary continue-button" disabled={Boolean(conversation.activeTurnId) || continuing || busy} onClick={() => void continueFresh()}>{continuing ? "Saving handoff…" : "Continue fresh"}</button>}{!legacy && locked && <div className="model-controls"><label><span>Claude model</span><strong>{selectedModel?.displayName ?? locked.model} · {locked.effort}</strong></label></div>}{!legacy && !locked && <div className="model-controls"><label><span>Claude model</span><select value={model} onChange={event => { const next = models.find(item => item.model === event.target.value); setModel(event.target.value); if (next) setEffort(next.supportedReasoningEfforts.some(item => item.reasoningEffort === effort) ? effort : next.defaultReasoningEffort); }}>{models.map(item => <option key={item.id} value={item.model} title={item.description}>{item.displayName}</option>)}</select></label>{(selectedModel?.supportedReasoningEfforts.length ?? 0) > 1 && <label><span>Effort</span><select value={effort} onChange={event => setEffort(event.target.value)}>{selectedModel?.supportedReasoningEfforts.map(item => <option key={item.reasoningEffort} value={item.reasoningEffort}>{item.reasoningEffort === "default" ? "Default" : item.reasoningEffort}</option>)}</select></label>}</div>}</div>
+        <div><h2>{conversation?.title ?? (archived ? "Archived conversations" : "Select a conversation")}</h2><span>{project ? `${project.displayName} · ${conversation?.activeTurnId ? `${activeName} is working` : legacy ? `${agentName} history · read-only` : conversation ? `Memory revision ${conversation.memoryRevision}` : "Ready"}` : "Choose a project to begin"}</span></div>
+        <div className="toolbar-actions">{conversation && <button className="secondary continue-button" disabled={Boolean(conversation.activeTurnId) || continuing || busy} onClick={() => void continueFresh()}>{continuing ? "Saving handoff…" : "Continue fresh"}</button>}{!legacy && locked && <div className="model-controls"><label><span>{activeName} model</span><strong>{selectedModel?.displayName ?? locked.model} · {locked.effort}</strong></label></div>}{!legacy && !locked && <div className="model-controls"><label><span>{activeName} model</span><select value={model} onChange={event => { const next = models.find(item => item.model === event.target.value); setModel(event.target.value); if (next) setEffort(next.supportedReasoningEfforts.some(item => item.reasoningEffort === effort) ? effort : next.defaultReasoningEffort); }}>{models.map(item => <option key={item.id} value={item.model} title={item.description}>{item.displayName}</option>)}</select></label>{(selectedModel?.supportedReasoningEfforts.length ?? 0) > 1 && <label><span>Effort</span><select value={effort} onChange={event => setEffort(event.target.value)}>{selectedModel?.supportedReasoningEfforts.map(item => <option key={item.reasoningEffort} value={item.reasoningEffort}>{item.reasoningEffort === "default" ? "Default" : item.reasoningEffort}</option>)}</select></label>}</div>}</div>
       </div>
-      {contextWarning && <div className={`context-banner ${conversation.contextState}`} role="status"><div><strong>{conversation.contextState === "exceeded" ? "This conversation reached its context limit." : conversation.contextState === "compacted" ? "Claude compacted this conversation." : "This conversation is getting full."}</strong><span>Your progress and project knowledge are saved. A fresh conversation will load the handoff automatically.</span></div><button className="primary" disabled={Boolean(conversation.activeTurnId) || continuing} onClick={() => void continueFresh()}>{conversation.activeTurnId ? "Available when work finishes" : "Continue in new conversation"}</button></div>}
-      {legacy && !archived && <div className="context-banner approaching" role="status"><div><strong>This conversation ran on Codex and is read-only.</strong><span>Its history is shown as exported. Continue in a new Claude conversation to carry its saved handoff and project knowledge forward.</span></div><button className="primary" disabled={continuing} onClick={() => void continueFresh()}>{continuing ? "Saving handoff…" : "Continue with Claude"}</button></div>}
+      {contextWarning && <div className={`context-banner ${conversation.contextState}`} role="status"><div><strong>{conversation.contextState === "exceeded" ? "This conversation reached its context limit." : conversation.contextState === "compacted" ? `${activeName} compacted this conversation.` : "This conversation is getting full."}</strong><span>Your progress and project knowledge are saved. A fresh conversation will load the handoff automatically.</span></div><button className="primary" disabled={Boolean(conversation.activeTurnId) || continuing} onClick={() => void continueFresh()}>{conversation.activeTurnId ? "Available when work finishes" : "Continue in new conversation"}</button></div>}
+      {legacy && !archived && <div className="context-banner approaching" role="status"><div><strong>This conversation ran on {agentName} and is read-only.</strong><span>{conversation?.provider === provider ? "It predates the move to Claude; its history is shown as exported." : `Chotu now runs ${activeName}; this history stays available to read.`} Continue in a new {activeName} conversation to carry its saved handoff and project knowledge forward.</span></div><button className="primary" disabled={continuing} onClick={() => void continueFresh()}>{continuing ? "Saving handoff…" : `Continue with ${activeName}`}</button></div>}
       {storage && !storage.healthy && <div className="storage-banner" role="alert"><strong>Workspace storage is low.</strong><span>{storage.freeBytes == null ? "Free space could not be measured." : `${formatStorage(storage.freeBytes)} free; ${formatStorage(storage.minimumFreeBytes)} is required to start new work.`}</span></div>}
       {!connected && <div className="connection-banner" role="status">Reconnecting… Your task can continue while the connection recovers.</div>}
       <section className="feed" ref={feedRef} onScroll={event => { const element = event.currentTarget; setAtBottom(element.scrollHeight - element.scrollTop - element.clientHeight < 100); }}>
         {!conversationId ? <div className="empty-state"><div className="brand-mark">C</div><h2>{archived ? "Archived conversations" : "Ready when you are"}</h2><p>{archived ? "Restore a conversation to continue its work and history." : "Build, inspect, fix, and verify any registered project. Project memory follows your work across conversations."}</p>{!archived && <button className="primary" disabled={!projectId} onClick={() => void newConversation()}>New conversation</button>}</div> : !feed.length ? <div className="empty-state compact"><h2>{historyLoading ? "Loading conversation…" : "What would you like to work on?"}</h2><p>{historyLoading ? "Retrieving your messages." : "Project context will be loaded automatically when you send a task."}</p></div> : <>{(feed.length > visibleFeedCount || historyCursor) && <button className="show-earlier" disabled={historyLoading} onClick={() => { if (feed.length > visibleFeedCount) setVisibleFeedCount(count => count + 240); else if (historyCursor) void loadHistory(conversationId, historyCursor); }}>{historyLoading ? "Loading…" : feed.length > visibleFeedCount ? `Show earlier activity (${feed.length - visibleFeedCount})` : "Load earlier history"}</button>}{shownFeed.map(item => <FeedCard key={item.key} item={item} agentName={agentName} viewAttachment={setAttachmentView} />)}</>}
-        {conversation?.activeTurnId && !selectedApprovals.length && <div className="working-indicator" role="status"><span className="spinner" />Claude is working…</div>}
-        {selectedApprovals.map(item => <ApprovalCard key={item.id} approval={item} decide={decide} />)}
+        {conversation?.activeTurnId && !selectedApprovals.length && <div className="working-indicator" role="status"><span className="spinner" />{activeName} is working…</div>}
+        {selectedApprovals.map(item => <ApprovalCard key={item.id} approval={item} decide={decide} agentName={activeName} />)}
         {!atBottom && <button className="jump-bottom" onClick={() => { setAtBottom(true); if (feedRef.current) feedRef.current.scrollTop = feedRef.current.scrollHeight; }}>↓ Latest</button>}
         <div />
       </section>
@@ -630,7 +636,7 @@ export function Workspace({ session, logout }: { session: Session; logout: () =>
         {queuedMessages.length > 0 && <div className="queued-list" aria-label="Queued follow-ups">{queuedMessages.map(item => <article key={item.id} className={item.status}><div><strong>{item.status === "failed" ? "Queue failed" : item.status === "starting" ? "Starting next" : "Queued next"}</strong><span>{item.text || "Follow-up accepted"}{item.attachmentCount ? ` · ${item.attachmentCount} attachment${item.attachmentCount === 1 ? "" : "s"}` : ""}</span>{item.error && <small>{item.error}</small>}</div><div>{item.status === "failed" && <button type="button" className="secondary" disabled={busy} onClick={() => void queuedAction(item, "retry")}>Retry</button>}{item.status !== "starting" && <button type="button" className="ghost" disabled={busy} onClick={() => void queuedAction(item, "cancel")}>Cancel</button>}</div></article>)}</div>}
         {modelRecommendation && recommendationKey !== dismissedRecommendation && <div className="model-advice" role="status"><div><strong>Model suggestion</strong><span>{modelRecommendation.reason}</span><small>{modelRecommendation.displayName} · {modelRecommendation.effort} reasoning</small></div><button type="button" className="secondary" onClick={() => { setModel(modelRecommendation.model); setEffort(modelRecommendation.effort); setDismissedRecommendation(""); }}>Use suggestion</button><button type="button" className="ghost" aria-label="Dismiss model suggestion" onClick={() => setDismissedRecommendation(recommendationKey)}>×</button></div>}
         {files.length > 0 && <div className="file-list">{files.map((item, index) => { const contentUrl = item.preview ?? item.contentUrl; const attachment = { id: item.attachmentId, name: item.name, mimeType: item.mimeType, contentUrl }; return <div className="file-chip" key={item.key}><button type="button" className="file-thumb" disabled={!contentUrl} aria-label={`View ${item.name}`} onClick={() => setAttachmentView(attachment)}>{isImage(item.mimeType, item.name) && contentUrl ? <img src={contentUrl} alt="" /> : <span aria-hidden="true">{fileIcon(item.mimeType)}</span>}</button><span title={item.name}>{item.name}<small>{item.attachmentId ? "Uploaded · " : ""}{bytes(item.size)}</small></span><button type="button" className="file-view" disabled={!contentUrl} onClick={() => setAttachmentView(attachment)}>View</button><button type="button" aria-label={`Remove ${item.name}`} onClick={() => removeFile(index)}>×</button></div>; })}</div>}
-        <textarea disabled={busy} aria-label="Message Claude" rows={2} placeholder={conversation?.activeTurnId ? "Steer or queue the next instruction…" : "Ask Claude to work on this project…"} value={message} onChange={event => setMessage(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !matchMedia("(pointer: coarse)").matches) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />
+        <textarea disabled={busy} aria-label={`Message ${activeName}`} rows={2} placeholder={conversation?.activeTurnId ? "Steer or queue the next instruction…" : `Ask ${activeName} to work on this project…`} value={message} onChange={event => setMessage(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && !matchMedia("(pointer: coarse)").matches) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />
         <div className="composer-actions"><button className="composer-icon" type="button" onClick={() => fileRef.current?.click()} disabled={busy} aria-label="Add attachment" title="Add attachment (images, audio, documents, ZIP)">＋</button><button className={`composer-icon ${dictating ? "recording" : ""}`} type="button" disabled={busy} onClick={dictate} title="Dictate; review before sending">●</button>{conversation?.activeTurnId && <><button type="button" className="danger" onClick={() => api(`/api/conversations/${conversationId}/interrupt`, { method: "POST" }).catch(problem => setError(problem.message))}>Stop</button><button type="button" className="secondary queue-next" disabled={busy || (!message.trim() && !files.length)} onClick={() => void submitMessage("queue")}>Queue next</button></>}<span>Draft saved · Enter to {conversation?.activeTurnId ? "steer" : "send"}</span><button className="send" disabled={busy || (!message.trim() && !files.length)}>{busy ? "Sending…" : conversation?.activeTurnId ? "Steer now ↑" : "Send ↑"}</button></div>
       </form>}
       {error && <div className="toast" role="alert" onClick={() => setError("")}>{error}<span>×</span></div>}
@@ -651,8 +657,8 @@ function AttachmentDialog({ attachment, close }: { attachment: FeedAttachment; c
   return <Dialog label={`View ${attachment.name}`} close={close} className="review-panel attachment-dialog"><header><div><p className="eyebrow">ATTACHMENT</p><h2>{attachment.name}</h2><span>{attachment.mimeType}</span></div><button className="icon-button" aria-label="Close attachment" onClick={close}>×</button></header><div className={`attachment-body ${audio ? "audio-preview" : ""}`}>{!url ? <p className="muted">This attachment is no longer available to preview.</p> : image ? <img src={url} alt={attachment.name} /> : audio ? <audio src={url} controls preload="metadata" aria-label={`Play ${attachment.name}`}>Your browser cannot play this audio file.</audio> : archive ? <p className="muted">ZIP archive attached. Download it to view its contents.</p> : <iframe src={url} title={attachment.name} />}</div><footer><span />{url && (archive ? <a className="secondary" href={url} download={attachment.name}>Download ZIP ↓</a> : <a className="secondary" href={url} target="_blank" rel="noreferrer">Open in new tab ↗</a>)}<button className="primary" onClick={close}>Close</button></footer></Dialog>;
 }
 
-function AttentionDialog({ approvals, decide, close }: { approvals: Approval[]; decide: (approval: Approval, decision: string, response?: unknown) => Promise<unknown>; close: () => void }) {
-  return <Dialog label="Needs your attention" close={close} className="review-panel attention-panel"><header><div><p className="eyebrow">NEEDS YOUR ATTENTION</p><h2>{approvals.length ? `${approvals.length} pending request${approvals.length === 1 ? "" : "s"}` : "Nothing is waiting"}</h2></div><button className="icon-button" aria-label="Close dialog" onClick={close}>×</button></header><div className="review-body">{approvals.length ? approvals.map(item => <ApprovalCard key={item.id} approval={item} decide={decide} />) : <div className="empty-state compact"><p>Claude has no pending approvals or questions.</p></div>}</div></Dialog>;
+function AttentionDialog({ approvals, decide, agentName, close }: { approvals: Approval[]; decide: (approval: Approval, decision: string, response?: unknown) => Promise<unknown>; agentName: string; close: () => void }) {
+  return <Dialog label="Needs your attention" close={close} className="review-panel attention-panel"><header><div><p className="eyebrow">NEEDS YOUR ATTENTION</p><h2>{approvals.length ? `${approvals.length} pending request${approvals.length === 1 ? "" : "s"}` : "Nothing is waiting"}</h2></div><button className="icon-button" aria-label="Close dialog" onClick={close}>×</button></header><div className="review-body">{approvals.length ? approvals.map(item => <ApprovalCard key={item.id} approval={item} decide={decide} agentName={agentName} />) : <div className="empty-state compact"><p>Claude has no pending approvals or questions.</p></div>}</div></Dialog>;
 }
 
 function AuditDialog({ records, close }: { records: AuditRecord[]; close: () => void }) {
@@ -681,11 +687,14 @@ function Dialog({ label, close, className, children }: { label: string; close: (
   return <div className="review-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}><section ref={panel} tabIndex={-1} role="dialog" aria-modal="true" aria-label={label} className={className}>{children}</section></div>;
 }
 
+function providerName(provider: AgentProvider): string { return provider === "codex" ? "Codex" : "Claude"; }
+
 function QuotaView({ quota, busy, error, refresh }: { quota: Quota | null; busy: boolean; error: string; refresh: () => void }) {
   const [open, setOpen] = useState(false);
-  const pill = (label: string, window: Quota["fiveHour"]) => <div className="quota-pill"><div><span>{label}</span><strong title={window ? `${window.remainingPercent}% remaining` : "Reported after Claude's next request"}>{window ? `${window.remainingPercent}%` : "—"}</strong></div><div className="meter"><i style={{ width: `${window?.remainingPercent ?? 0}%` }} /></div></div>;
+  const name = providerName(quota?.provider ?? "claude");
+  const pill = (label: string, window: Quota["fiveHour"]) => <div className="quota-pill"><div><span>{label}</span><strong title={window ? `${window.remainingPercent}% remaining` : `Reported after ${name}'s next request`}>{window ? `${window.remainingPercent}%` : "—"}</strong></div><div className="meter"><i style={{ width: `${window?.remainingPercent ?? 0}%` }} /></div></div>;
   const detail = (label: string, window: Quota["fiveHour"]) => <div className="quota-detail"><strong>{label}</strong>{window ? <><span>{window.remainingPercent}% remaining · {window.usedPercent}% used</span><small>Resets {resetTime(window.resetsAt)}</small></> : <span>Not reported yet</span>}</div>;
-  return <div className="quota-wrap"><button className="quota-strip" aria-label="Claude usage" onClick={() => setOpen(current => !current)}>{pill("Claude 5h", quota?.fiveHour ?? null)}{pill("7 day", quota?.weekly ?? null)}</button>{open && <div className="quota-popover"><strong>Claude plan usage</strong><button className="ghost" onClick={refresh} disabled={busy}>{busy ? "Refreshing…" : "Refresh"}</button>{error && <p className="error">{error}</p>}{quota?.rateLimitReached && <p className="error">Claude's usage limit is reached{quota.resetsAt ? `; it resets ${resetTime(quota.resetsAt)}` : ""}.</p>}{quota?.updatedAt ? <small>Reported by Claude {new Date(quota.updatedAt).toLocaleTimeString()}</small> : <small>Claude reports usage with each request; values appear after its next response.</small>}{detail("5-hour window", quota?.fiveHour ?? null)}{detail("7-day window", quota?.weekly ?? null)}</div>}</div>;
+  return <div className="quota-wrap"><button className="quota-strip" aria-label={`${name} usage`} onClick={() => setOpen(current => !current)}>{pill(`${name} 5h`, quota?.fiveHour ?? null)}{pill("7 day", quota?.weekly ?? null)}</button>{open && <div className="quota-popover"><strong>{name} plan usage</strong><button className="ghost" onClick={refresh} disabled={busy}>{busy ? "Refreshing…" : "Refresh"}</button>{error && <p className="error">{error}</p>}{quota?.rateLimitReached && <p className="error">{name}'s usage limit is reached{quota.resetsAt ? `; it resets ${resetTime(quota.resetsAt)}` : ""}.</p>}{quota?.updatedAt ? <small>Reported by {name} {new Date(quota.updatedAt).toLocaleTimeString()}</small> : <small>{name} reports usage with each request; values appear after its next response.</small>}{detail("5-hour window", quota?.fiveHour ?? null)}{detail("7-day window", quota?.weekly ?? null)}</div>}</div>;
 }
 
 function FeedCard({ item, agentName, viewAttachment }: { item: Feed; agentName: string; viewAttachment: (attachment: FeedAttachment) => void }) {

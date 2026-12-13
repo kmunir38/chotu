@@ -1,11 +1,13 @@
 import "dotenv/config";
 import express from "express";
 import { createServer } from "node:http";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { AuthService } from "./auth/service.js";
+import type { AgentPolicy } from "./agent/driver.js";
 import { ClaudeAgentClient } from "./claude/agent.js";
+import { CodexAgentClient } from "./codex/agent.js";
 import { loadConfig } from "./config.js";
 import { AppDatabase } from "./db/database.js";
 import { ProjectRegistry } from "./projects/registry.js";
@@ -31,14 +33,20 @@ async function main() {
   // Tools may never read agent credentials, application state, or this service's own code and configuration.
   // The upload root is handled separately: sandboxed commands see only the active conversation's uploads.
   const stateDir = path.dirname(config.databasePath);
+  // The service's own CODEX_HOME lives with the application state, so it is protected like the rest of it.
+  if (config.agentProvider === "codex") mkdirSync(config.codexHome, { recursive: true, mode: 0o700 });
   const stateEntries = existsSync(stateDir) ? readdirSync(stateDir).map(name => path.join(stateDir, name)).filter(item => !isInside(config.uploadDir, item)) : [];
   const credentialPaths = [".claude", ".claude.json", ".codex", ".ssh", ".aws", ".git-credentials", ".config/gh", ".docker/config.json", ".npmrc"].map(item => path.join(homedir(), item));
   const protectedPaths = [...new Set([...credentialPaths, ...stateEntries, config.databasePath, memoryDir, config.legacyHistoryDir, process.cwd(), "/etc/codex-remote-workspace.env"])]
     .filter(item => !config.allowedProjectRoots.some(root => isInside(root, item)) && !isInside(config.uploadDir, item));
-  const agent = new ClaudeAgentClient({ bashSandbox: config.claudeBashSandbox, allowedDomains: config.claudeAllowedDomains, protectedPaths, uploadRoot: config.uploadDir }, config.claudeExecutable);
+  const policy: AgentPolicy = { bashSandbox: config.claudeBashSandbox, allowedDomains: config.claudeAllowedDomains, protectedPaths, uploadRoot: config.uploadDir };
+  const claude = new ClaudeAgentClient(policy, config.claudeExecutable);
+  const codex = new CodexAgentClient({ ...policy, codexHome: config.codexHome }, config.codexExecutable);
+  // Only the active provider runs turns; the other one only reads history for its existing, now read-only, conversations.
+  const [agent, reader] = config.agentProvider === "codex" ? [codex, claude] : [claude, codex];
   const tasks = new TaskService(db, projects, events, config);
   const memory = new ProjectMemoryService(db, projects, memoryDir);
-  const workspace = new WorkspaceService(db, projects, agent, events, tasks, memory, { uploadDir: config.uploadDir, legacyHistoryDir: config.legacyHistoryDir, maxConcurrentTurns: config.claudeMaxConcurrentTurns, bashSandbox: config.claudeBashSandbox === "required", commandApproval: config.claudeCommandApproval, hostAccess: config.claudeHostAccess, protectedPaths, contextHandoffPercent: config.contextHandoffPercent ?? 80, projectRoots: config.allowedProjectRoots, ...(config.projectAccount ? { projectLock: { model: config.projectAccount.model, effort: config.projectAccount.effort } } : {}) });
+  const workspace = new WorkspaceService(db, projects, agent, events, tasks, memory, { uploadDir: config.uploadDir, legacyHistoryDir: config.legacyHistoryDir, maxConcurrentTurns: config.claudeMaxConcurrentTurns, bashSandbox: config.claudeBashSandbox === "required", commandApproval: config.claudeCommandApproval, hostAccess: config.claudeHostAccess, protectedPaths, contextHandoffPercent: config.contextHandoffPercent ?? 80, projectRoots: config.allowedProjectRoots, historyReaders: { [reader.provider]: reader }, ...(config.projectAccount ? { projectLock: { model: config.projectAccount.model, effort: config.projectAccount.effort } } : {}) });
   const app = createApp({ config, db, auth, projects, workspace, events });
 
   if (config.production) {

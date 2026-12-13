@@ -1,6 +1,6 @@
 # Security model
 
-Chotu (formerly Codex Remote Workspace) is an Internet-facing control plane over a powerful local coding agent (Claude Code, through the Claude Agent SDK). Treat compromise of the web account as compromise of every configured project writable by the service account. It is designed for one trusted operator, not mutually untrusted tenants.
+Chotu (formerly Codex Remote Workspace) is an Internet-facing control plane over a powerful local coding agent (Claude Code through the Claude Agent SDK by default, or the OpenAI Codex CLI's app-server with `AGENT_PROVIDER=codex`). Treat compromise of the web account as compromise of every configured project writable by the service account. It is designed for one trusted operator, not mutually untrusted tenants.
 
 ## Trust boundaries
 
@@ -10,10 +10,16 @@ Sessions are random opaque tokens stored only as HMAC hashes, with HttpOnly, Sec
 
 Uploads have capped sizes and aggregate conversation limits, random server filenames, restricted extensions, signature or UTF-8/content validation, and realpath/symlink checks before agent or browser access. Uploaded files are data only and are never executed. Their content endpoint is authenticated, verifies conversation ownership and the stored realpath, and serves files inline with restrictive content headers. There is no generic command endpoint or application-managed preview runner; build, deploy, Git, and merge requests use the ordinary Claude prompt and approval path.
 
+### Codex
+
+With `AGENT_PROVIDER=codex`, each turn runs its own `codex app-server` child over stdio with the same stripped environment, `CODEX_HOME` set to the service's own `CODEX_HOME_DIR` (never the operator's personal `~/.codex`, its configuration, trusted projects, or MCP servers), and ChatGPT apps, plugins, hooks, browser and computer use, sub-agents, the auto-review approver, and background terminals disabled. Every turn uses the `untrusted` approval policy reviewed by the user, so every command and patch reaches the browser or the operator's critical-only server policy; Codex's own auto-reviewer is never used. With the sandbox on, a permission profile mirrors Claude's: project-only writes, credentials, application state, `CODEX_HOME_DIR`, and other conversations' uploads unreadable, and network limited to `CLAUDE_ALLOWED_DOMAINS`. Requests to widen the sandbox are declined, and an approved escalation still runs inside it. The project is marked untrusted, so project-level Codex configuration, rules, or hooks a turn writes never load. Restricted turns are always confined and their patches are checked path by path.
+
 ## Remaining risks
 
 - This is a single-user application and has no tenant isolation. Unix permissions remain a critical boundary.
 - Approved Claude commands execute as the service account inside the Bash sandbox. Approving a command still lets it do anything inside the project, and approving a network host lets sandboxed commands reach it. `CLAUDE_BASH_SANDBOX=off` removes the confinement. The optional full-access drop-in (sandbox off, critical-only approvals, sudo enabled) makes authenticated web access equivalent to root on the host; use it only on a private server you alone control, and keep TOTP required. Its automatic approvals are pattern-based and can be evaded by a disguised command, for example one planted in project files or a fetched web page.
+- Codex upload isolation is computed when a turn starts: Codex cannot re-allow a directory inside a denied one, so the other conversations' upload directories that exist then are denied individually. Uploads another conversation creates while a Codex turn is running are not hidden from that turn.
+- Codex patches are reviewed like commands: every target path is shown in the approval, checked by the critical-only policy, and confined to the project server-side for restricted turns.
 - The Read, Edit, and Write tools are governed by Claude Code's permission system rather than the Bash sandbox: reads outside the project prompt for approval, and deny rules block credentials and application state even if approved.
 - Enforce an EC2 security group/firewall that exposes only SSH, HTTP, and HTTPS; never expose the Node listener.
 - In-memory login throttling resets on restart; Nginx provides the outer rate boundary. Distributed deployments would require a shared limiter.
@@ -22,4 +28,4 @@ Uploads have capped sizes and aggregate conversation limits, random server filen
 
 ## Secrets and incident response
 
-Never expose `.env`, `/etc/codex-remote-workspace.env`, the database, upload directory, project files, `~/.claude`, `~/.claude.json`, or `~/.codex`. Logs intentionally omit request bodies, cookies, credentials, Claude stderr, and private file contents. On suspected compromise: stop the service, revoke Claude (and any remaining Codex) authentication, rotate session/encryption/password credentials, invalidate sessions in SQLite, inspect audit records and project Git histories, then rebuild from a trusted copy. Report security issues privately to the administrator; do not include secrets or private source in reports.
+Never expose `.env`, `/etc/codex-remote-workspace.env`, the database, upload directory, project files, `~/.claude`, `~/.claude.json`, `~/.codex`, or `CODEX_HOME_DIR`. Logs intentionally omit request bodies, cookies, credentials, Claude stderr, and private file contents. On suspected compromise: stop the service, revoke Claude (and any remaining Codex) authentication, rotate session/encryption/password credentials, invalidate sessions in SQLite, inspect audit records and project Git histories, then rebuild from a trusted copy. Report security issues privately to the administrator; do not include secrets or private source in reports.

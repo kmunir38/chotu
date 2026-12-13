@@ -258,6 +258,16 @@ export class AppDatabase {
     if (!conversationColumns.some(column => column.name === "claude_session_id")) this.raw.exec("ALTER TABLE conversations ADD COLUMN claude_session_id TEXT");
     // Restricted conversations belong to the project account: every turn in them runs confined to the project on the locked model.
     if (!conversationColumns.some(column => column.name === "restricted")) this.raw.exec("ALTER TABLE conversations ADD COLUMN restricted INTEGER NOT NULL DEFAULT 0");
+    if (!conversationColumns.some(column => column.name === "legacy")) {
+      // Codex conversations that exist now predate the Claude migration; their threads live in the old ~/.codex and
+      // are served from the one-time export. New Codex conversations (AGENT_PROVIDER=codex) are live, not legacy.
+      this.raw.exec("BEGIN IMMEDIATE");
+      try {
+        this.raw.exec("ALTER TABLE conversations ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0");
+        this.raw.exec("UPDATE conversations SET legacy=1 WHERE provider='codex'");
+        this.raw.exec("COMMIT");
+      } catch (error) { this.raw.exec("ROLLBACK"); throw error; }
+    }
     this.raw.exec("CREATE UNIQUE INDEX IF NOT EXISTS conversations_claude_session_idx ON conversations(claude_session_id) WHERE claude_session_id IS NOT NULL");
     this.raw.exec("CREATE INDEX IF NOT EXISTS conversations_predecessor_idx ON conversations(predecessor_conversation_id); CREATE INDEX IF NOT EXISTS conversations_successor_idx ON conversations(successor_conversation_id)");
     const attachmentColumns = this.all<{ name: string }>("PRAGMA table_info(attachments)");

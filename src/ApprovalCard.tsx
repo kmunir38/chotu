@@ -3,7 +3,7 @@ import type { Approval } from "./api";
 
 type Question = { id: string; question: string; header?: string; multiSelect?: boolean; options?: Array<{ label: string; description: string }> | null };
 type DecisionOption = { token: string; label: string; tone: "primary" | "secondary" | "danger"; description?: string };
-export function ApprovalCard({ approval, decide }: { approval: Approval; decide: (a: Approval, d: string, response?: unknown) => Promise<unknown> }) {
+export function ApprovalCard({ approval, decide, agentName }: { approval: Approval; decide: (a: Approval, d: string, response?: unknown) => Promise<unknown>; agentName: string }) {
   const [answers, setAnswers] = useState<Record<string, string[]>>({}), [other, setOther] = useState<Record<string, string>>({}), [busy, setBusy] = useState(false), [error, setError] = useState("");
   const params = approval.params;
   const asking = approval.method === "claude/askUserQuestion";
@@ -26,7 +26,7 @@ export function ApprovalCard({ approval, decide }: { approval: Approval; decide:
     const response = decision === "accept" && questions.length ? Object.fromEntries(questions.map(q => [q.id, { answers: chosen(q) }])) : undefined;
     setBusy(true); try { await decide(approval, decision, response); } catch (problem) { setError((problem as Error).message); } finally { setBusy(false); }
   }
-  const heading = asking ? "Claude has a question"
+  const heading = asking ? `${agentName} has a question`
     : toolName === "Bash" ? "Run this command?"
     : ["Edit", "Write", "NotebookEdit"].includes(toolName) ? "Allow file changes?"
     : toolName === "SandboxNetworkAccess" ? "Allow network access?"

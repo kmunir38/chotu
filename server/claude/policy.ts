@@ -9,7 +9,8 @@ import path from "node:path";
 /** `full` host access (operator-chosen): sudo and changes outside the project are routine; only the most destructive actions wait. */
 export type PolicyContext = { cwd: string; protectedPaths: string[]; hostAccess?: "project" | "full" };
 
-const privilegeRule: [RegExp, string] = [/(^|[;&|(`]|\s)(sudo|su|doas|pkexec)(\s|$)/, "uses elevated privileges"];
+// A quote also delimits a command word, as in `bash -c 'sudo …'`.
+const privilegeRule: [RegExp, string] = [/(^|[;&|(`'"]|\s)(sudo|su|doas|pkexec)(\s|$|['"])/, "uses elevated privileges"];
 const commandRules: Array<[RegExp, string]> = [
   [/\b(shutdown|reboot|poweroff|halt)\b|\bsystemctl\s+(reboot|poweroff|halt|suspend|hibernate|isolate)\b|\binit\s+[06]\b/, "shuts down or reboots the server"],
   [/codex-remote-workspace/, "acts on the workspace service itself"],
@@ -32,9 +33,10 @@ export function criticalReason(toolName: string, input: Record<string, unknown>,
   if (toolName === "AskUserQuestion") return "asks you a question";
   if (toolName === "Bash") return commandReason(typeof input.command === "string" ? input.command : "", context);
   if (projectWriteTools.has(toolName)) {
-    const target = String(input.file_path ?? input.notebook_path ?? "");
-    if (!target || !path.isAbsolute(target) || context.hostAccess === "full") return null;
-    return inside(path.resolve(target), context.cwd) || inside(path.resolve(target), "/tmp") ? null : "edits a file outside this project";
+    if (context.hostAccess === "full") return null;
+    // A Codex patch lists every file it touches in `paths`.
+    const targets = Array.isArray(input.paths) ? input.paths.map(String) : [String(input.file_path ?? input.notebook_path ?? "")];
+    return targets.some(target => target && path.isAbsolute(target) && !inside(path.resolve(target), context.cwd) && !inside(path.resolve(target), "/tmp")) ? "edits a file outside this project" : null;
   }
   if (routineTools.has(toolName)) return null;
   return "uses a tool this workspace does not pre-approve";

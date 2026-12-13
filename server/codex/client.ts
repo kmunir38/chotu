@@ -7,6 +7,12 @@ type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => vo
 
 export type CodexNotification = { method: string; params?: Record<string, unknown>; emittedAtMs?: number };
 export type CodexServerRequest = { id: RpcId; method: string; params?: Record<string, unknown> };
+/**
+ * `args` are appended to `codex app-server --stdio`; `env` replaces the default stripped environment; `restart: false`
+ * makes the client single-use, as a turn's child must never come back after it exits; `optOutNotifications` are
+ * notification methods the server should not send at all.
+ */
+export type CodexClientOptions = { args?: string[]; env?: NodeJS.ProcessEnv; restart?: boolean; optOutNotifications?: string[] };
 
 export class CodexAppServerClient extends EventEmitter {
   private child: ChildProcessWithoutNullStreams | null = null;
@@ -18,7 +24,7 @@ export class CodexAppServerClient extends EventEmitter {
   private generation = 0;
   private initialized = false;
 
-  constructor(private binary = "codex") { super(); }
+  constructor(private binary = "codex", private options: CodexClientOptions = {}) { super(); }
   private assertUnprivileged(): void { if (typeof process.getuid === "function" && process.getuid() === 0) throw new Error("Codex app-server must not run as root"); }
 
   start(): Promise<void> {
@@ -55,9 +61,12 @@ export class CodexAppServerClient extends EventEmitter {
     this.assertUnprivileged();
     const generation = ++this.generation;
     this.emit("status", { status: "starting", generation });
-    const childEnv = { ...process.env };
-    for (const key of ["SESSION_SECRET", "APP_ENCRYPTION_KEY", "APP_PASSWORD", "APP_PASSWORD_HASH", "PROJECTS_JSON", "DATABASE_PATH", "UPLOAD_DIR", "ALLOWED_PROJECT_ROOTS"]) delete childEnv[key];
-    const child = spawn(this.binary, ["app-server", "--stdio"], { stdio: ["pipe", "pipe", "pipe"], env: childEnv });
+    let childEnv = this.options.env;
+    if (!childEnv) {
+      childEnv = { ...process.env };
+      for (const key of ["SESSION_SECRET", "APP_ENCRYPTION_KEY", "APP_PASSWORD", "APP_PASSWORD_HASH", "PROJECTS_JSON", "DATABASE_PATH", "UPLOAD_DIR", "ALLOWED_PROJECT_ROOTS"]) delete childEnv[key];
+    }
+    const child = spawn(this.binary, ["app-server", "--stdio", ...(this.options.args ?? [])], { stdio: ["pipe", "pipe", "pipe"], env: childEnv });
     this.child = child;
     const lines = readline.createInterface({ input: child.stdout });
     lines.on("line", (line) => this.handleLine(line));
@@ -68,8 +77,8 @@ export class CodexAppServerClient extends EventEmitter {
 
     try {
       await this.requestRaw("initialize", {
-        clientInfo: { name: "codex_remote_workspace", title: "Codex Remote Workspace", version: "0.1.0" },
-        capabilities: { experimentalApi: false },
+        clientInfo: { name: "chotu", title: "Chotu", version: "0.2.0" },
+        capabilities: { experimentalApi: false, ...(this.options.optOutNotifications?.length ? { optOutNotificationMethods: this.options.optOutNotifications } : {}) },
       }, 30_000);
       this.write({ method: "initialized", params: {} });
       this.restartAttempt = 0;
@@ -126,7 +135,7 @@ export class CodexAppServerClient extends EventEmitter {
     this.readyPromise = null;
     this.rejectPending(error);
     this.emit("status", { status: "stopped", error: error.message, generation: this.generation });
-    if (this.stopping) return;
+    if (this.stopping || this.options.restart === false) return;
     const delay = Math.min(30_000, 500 * 2 ** Math.min(this.restartAttempt++, 6));
     setTimeout(() => { if (!this.stopping && !this.readyPromise) this.start().catch((spawnError) => this.emit("protocolError", spawnError)); }, delay).unref();
   }

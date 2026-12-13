@@ -49,8 +49,8 @@ export function createApp(services: AppServices) {
   app.use(attachAuth(auth));
 
   app.get("/health/live", (_req, res) => res.json({ status: "ok" }));
-  app.get("/health/ready", (_req, res) => { try { db.get("SELECT 1 AS ok"); const state = workspace.readiness(); const storage = storageStatus(config); const ready = state.ready && storage.healthy; res.status(ready ? 200 : 503).json({ status: ready ? "ready" : "not_ready", agent: { provider: "claude", status: state.status }, database: "ready", storage }); } catch { res.status(503).json({ status: "not_ready", agent: { provider: "claude", status: workspace.readiness().status }, database: "unavailable", storage: storageStatus(config) }); } });
-  app.get("/api/health", (_req, res) => { const state = workspace.readiness(); res.status(state.ready ? 200 : 503).json({ ok: state.ready, agent: { provider: "claude", status: state.status } }); });
+  app.get("/health/ready", (_req, res) => { try { db.get("SELECT 1 AS ok"); const state = workspace.readiness(); const storage = storageStatus(config); const ready = state.ready && storage.healthy; res.status(ready ? 200 : 503).json({ status: ready ? "ready" : "not_ready", agent: { provider: workspace.provider, status: state.status }, database: "ready", storage }); } catch { res.status(503).json({ status: "not_ready", agent: { provider: "claude", status: workspace.readiness().status }, database: "unavailable", storage: storageStatus(config) }); } });
+  app.get("/api/health", (_req, res) => { const state = workspace.readiness(); res.status(state.ready ? 200 : 503).json({ ok: state.ready, agent: { provider: workspace.provider, status: state.status } }); });
   app.get("/api/auth/session", (req, res) => {
     if (!req.auth) { res.status(401).json({ authenticated: false }); return; }
     res.json(sessionView(req.auth));
@@ -113,11 +113,11 @@ export function createApp(services: AppServices) {
   api.get("/models", asyncHandler(async (req, res) => {
     const models = await workspace.getModels();
     const scope = req.auth!.projectScope;
-    if (!scope) { res.json({ models }); return; }
-    // The project account sees only its locked model and effort.
-    const locked = models.find(item => item.model === scope.model || item.resolvedModel === scope.model);
+    if (!scope) { res.json({ models, provider: workspace.provider }); return; }
+    // The project account sees only its locked model and effort. An empty lock means the provider's default model.
+    const locked = scope.model ? models.find(item => item.model === scope.model || item.resolvedModel === scope.model) : models.find(item => item.isDefault) ?? models[0];
     const effort = locked?.supportedReasoningEfforts.filter(item => item.reasoningEffort === scope.effort) ?? [];
-    res.json({ models: locked && effort.length ? [{ ...locked, supportedReasoningEfforts: effort, defaultReasoningEffort: scope.effort, isDefault: true }] : [] });
+    res.json({ provider: workspace.provider, models: locked && effort.length ? [{ ...locked, supportedReasoningEfforts: effort, defaultReasoningEffort: scope.effort, isDefault: true }] : [] });
   }));
   api.get("/quota", asyncHandler(async (req, res) => { res.setHeader("Cache-Control", "no-store"); res.json({ quota: workspace.getQuota() }); }));
 

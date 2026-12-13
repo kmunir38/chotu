@@ -1,22 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { getSessionInfo, getSessionMessages, query as sdkQuery, type CanUseTool, type ModelInfo, type Options, type Query, type SDKMessage, type SDKRateLimitInfo, type SDKUserMessage, type SessionMessage, type Settings } from "@anthropic-ai/claude-agent-sdk";
-import { Channel, type AgentDriver, type AgentPrompt, type AgentStatus, type AgentTurn, type FeedTurn, type TurnOptions, type UsageView } from "../agent/driver.js";
-import type { ClaudeBashSandbox } from "../config.js";
+import { agentEnvironment, Channel, type AgentDriver, type AgentPolicy, type AgentPrompt, type AgentStatus, type AgentTurn, type FeedTurn, type TurnOptions, type UsageView } from "../agent/driver.js";
 import type { AgentModel } from "../types.js";
 import { transcriptTurns } from "./history.js";
 import { ClaudeTurn, permissionCallback, userMessage } from "./turn.js";
 import { emptyUsage, mergeRateLimit } from "./usage.js";
 
 export type QueryFunction = (params: { prompt: AsyncIterable<SDKUserMessage>; options?: Options }) => Query;
-export type { AgentStatus } from "../agent/driver.js";
-/** `protectedPaths` are never readable by tools; `uploadRoot` is hidden from sandboxed commands except the conversation's own upload directory. */
-export type AgentPolicy = { bashSandbox: ClaudeBashSandbox; allowedDomains: string[]; protectedPaths: string[]; uploadRoot: string };
+export type { AgentPolicy, AgentStatus } from "../agent/driver.js";
 type RunOptions = TurnOptions & { sessionId: string; resume: boolean; canUseTool: CanUseTool };
 
 /** Built-in tools the workspace exposes. Everything else (worktrees, schedulers, remote triggers, cross-project messaging) stays unavailable. */
 export const workspaceTools = ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "NotebookEdit", "TodoWrite", "WebFetch", "WebSearch", "AskUserQuestion", "Agent", "TaskStop"];
-const strippedEnv = ["SESSION_SECRET", "APP_ENCRYPTION_KEY", "APP_PASSWORD", "APP_PASSWORD_HASH", "PROJECTS_JSON", "DATABASE_PATH", "UPLOAD_DIR", "ALLOWED_PROJECT_ROOTS", "PROJECT_MEMORY_DIR", "LEGACY_CODEX_HISTORY_DIR", "CLAUDE_BINARY", "CLAUDE_BASH_SANDBOX", "CLAUDE_COMMAND_APPROVAL", "CLAUDE_HOST_ACCESS", "CLAUDE_ALLOWED_DOMAINS", "CLAUDE_MAX_CONCURRENT_TURNS", "PROJECT_ACCOUNT_USERNAME", "PROJECT_ACCOUNT_PASSWORD", "PROJECT_ACCOUNT_PASSWORD_HASH", "PROJECT_ACCOUNT_PROJECT", "PROJECT_ACCOUNT_MODEL", "PROJECT_ACCOUNT_EFFORT"];
 
 export class AgentRun {
   private closed = false;
@@ -99,8 +95,7 @@ export class ClaudeAgentClient extends EventEmitter implements AgentDriver {
   }
 
   private baseOptions(): Options {
-    const env: Record<string, string | undefined> = { ...process.env };
-    for (const key of strippedEnv) delete env[key];
+    const env = agentEnvironment();
     env.CLAUDE_AGENT_SDK_CLIENT_APP = "chotu/0.2.0";
     // Turns are request/response; a background command would outlive the turn that the user approved.
     env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = "1";

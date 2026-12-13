@@ -7,6 +7,22 @@ export type FeedItem = Record<string, unknown> & { type: string; id: string };
 export type FeedTurn = { id: string; status: string; items: FeedItem[] };
 
 export type AgentStatus = "starting" | "ready" | "unavailable";
+/**
+ * Confinement shared by every provider. `protectedPaths` are never readable by tools; `uploadRoot` is hidden from
+ * sandboxed commands except the conversation's own upload directory; `bashSandbox: "off"` drops command confinement
+ * (approvals still apply), except for restricted turns, which are always sandboxed.
+ */
+export type AgentPolicy = { bashSandbox: "required" | "off"; allowedDomains: string[]; protectedPaths: string[]; uploadRoot: string };
+
+/** Application secrets and configuration that no agent child process may inherit. */
+export const strippedEnvironment = ["SESSION_SECRET", "APP_ENCRYPTION_KEY", "APP_PASSWORD", "APP_PASSWORD_HASH", "PROJECTS_JSON", "DATABASE_PATH", "UPLOAD_DIR", "ALLOWED_PROJECT_ROOTS", "PROJECT_MEMORY_DIR", "LEGACY_CODEX_HISTORY_DIR", "AGENT_PROVIDER", "CLAUDE_BINARY", "CLAUDE_BASH_SANDBOX", "CLAUDE_COMMAND_APPROVAL", "CLAUDE_HOST_ACCESS", "CLAUDE_ALLOWED_DOMAINS", "CLAUDE_MAX_CONCURRENT_TURNS", "CODEX_BINARY", "CODEX_HOME_DIR", "PROJECT_ACCOUNT_USERNAME", "PROJECT_ACCOUNT_PASSWORD", "PROJECT_ACCOUNT_PASSWORD_HASH", "PROJECT_ACCOUNT_PROJECT", "PROJECT_ACCOUNT_MODEL", "PROJECT_ACCOUNT_EFFORT"];
+
+/** A copy of this process's environment without application secrets, for an agent child. */
+export function agentEnvironment(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const key of strippedEnvironment) delete env[key];
+  return env;
+}
 export type AttachmentInput = { id: string; originalName: string; mimeType: string; storedPath: string };
 
 export type UsageWindow = { usedPercent: number; remainingPercent: number; resetsAt: number | null; status: string | null };
