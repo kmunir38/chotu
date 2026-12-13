@@ -1,5 +1,5 @@
 [Unit]
-Description=Codex Remote Workspace (Claude agent)
+Description=Chotu workspace (Claude Code or Codex agent)
 After=network-online.target
 Wants=network-online.target
 
@@ -29,7 +29,7 @@ AppArmorProfile=codex-remote-workspace
 PrivateTmp=true
 ProtectSystem=full
 # ProtectKernelTunables and ProtectKernelLogs over-mount parts of /proc, which stops
-# Bubblewrap from mounting a fresh /proc for Claude Code's Bash sandbox. The service
+# Bubblewrap from mounting a fresh /proc for the agent's sandbox. The service
 # runs unprivileged, so the sandbox (project-only writes, no credential reads,
 # per-host network approval) is the stronger boundary to keep.
 ProtectKernelModules=true
@@ -38,7 +38,8 @@ RestrictSUIDSGID=true
 LockPersonality=true
 RestrictRealtime=true
 SystemCallArchitectures=native
-# Claude Code keeps its login and session transcripts under ~/.claude and ~/.claude.json.
+# Claude Code keeps its login and session transcripts under ~/.claude and ~/.claude.json; Codex keeps
+# its login and threads in CODEX_HOME_DIR (default codex-home beside the database, under /var/lib/codex-remote).
 ReadWritePaths=/home/ubuntu/workspace/codex-web/data /var/lib/codex-remote /srv/codex/projects /home/ubuntu/.claude /home/ubuntu/.claude.json
 
 [Install]

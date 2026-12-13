@@ -1,6 +1,23 @@
 {
   "name": "chotu",
   "version": "0.2.0",
+  "description": "Self-hosted web workspace for running Claude Code or OpenAI Codex on your own server, with browser approvals and a fail-closed sandbox.",
+  "keywords": [
+    "claude-code",
+    "codex",
+    "ai-agent",
+    "coding-agent",
+    "self-hosted",
+    "remote-development"
+  ],
+  "homepage": "https://github.com/kmunir38/chotu#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kmunir38/chotu.git"
+  },
+  "bugs": {
+    "url": "https://github.com/kmunir38/chotu/issues"
+  },
   "private": true,
   "type": "module",
   "engines": {
