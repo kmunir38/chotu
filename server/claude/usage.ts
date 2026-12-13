@@ -1,17 +1,7 @@
 import type { SDKRateLimitInfo } from "@anthropic-ai/claude-agent-sdk";
+import type { UsageView, UsageWindow } from "../agent/driver.js";
 
-export type UsageWindow = { usedPercent: number; remainingPercent: number; resetsAt: number | null; status: string | null };
-/** Claude plan usage as reported by Claude Code's `rate_limit_event`. It is only known after Claude has made a request. */
-export type UsageView = {
-  provider: "claude";
-  fiveHour: UsageWindow | null;
-  weekly: UsageWindow | null;
-  status: SDKRateLimitInfo["status"] | null;
-  rateLimitReached: boolean;
-  limitType: string | null;
-  resetsAt: number | null;
-  updatedAt: string | null;
-};
+export type { UsageView, UsageWindow } from "../agent/driver.js";
 
 type UnifiedWindow = { utilization?: number; resetsAt?: number; status?: string };
 type RateLimitWithWindows = SDKRateLimitInfo & { unifiedWindows?: { five_hour?: UnifiedWindow; seven_day?: UnifiedWindow } };
@@ -20,7 +10,7 @@ export function emptyUsage(): UsageView {
   return { provider: "claude", fiveHour: null, weekly: null, status: null, rateLimitReached: false, limitType: null, resetsAt: null, updatedAt: null };
 }
 
-/** Utilization is a 0–1 fraction; windows are identified by name, never by position. */
+/** Claude plan usage from Claude Code's `rate_limit_event`, known only after Claude has made a request. Utilization is a 0–1 fraction; windows are identified by name, never by position. */
 export function mergeRateLimit(previous: UsageView, info: RateLimitWithWindows, at = new Date()): UsageView {
   const window = (value: UnifiedWindow | undefined, fallback: UsageWindow | null): UsageWindow | null => {
     if (!value || typeof value.utilization !== "number" || !Number.isFinite(value.utilization)) return fallback;

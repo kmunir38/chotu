@@ -1,15 +1,10 @@
-import { createHash } from "node:crypto";
 import type { SessionMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { FeedItem, FeedTurn } from "../agent/driver.js";
 
-export type FeedItem = Record<string, unknown> & { type: string; id: string };
-export type FeedTurn = { id: string; status: string; items: FeedItem[] };
+export { operationUuid } from "../agent/driver.js";
+export type { FeedItem, FeedTurn } from "../agent/driver.js";
+
 type Block = { type?: string; id?: string; name?: string; input?: unknown; text?: string; tool_use_id?: string; content?: unknown; is_error?: boolean; source?: unknown };
-
-/** A stable RFC 4122-shaped UUID derived from a client operation ID, so a lost response can be reconciled against the transcript. */
-export function operationUuid(operationId: string): string {
-  const hex = createHash("sha256").update(`crw-message:${operationId}`).digest("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${((parseInt(hex[16]!, 16) & 0x3) | 0x8).toString(16)}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-}
 
 /** Maps one Claude tool call onto the feed item vocabulary the browser already renders. */
 export function toolItem(id: string, name: string, input: unknown, status: string, output?: string): FeedItem {

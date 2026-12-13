@@ -3,12 +3,9 @@ import { realpathSync } from "node:fs";
 import { isIPv4, isIPv6 } from "node:net";
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import type { CanUseTool, ModelInfo, PermissionResult, PermissionUpdate, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { operationUuid, type AgentDriver, type AgentPrompt, type AgentTurn, type AttachmentInput, type PermissionDecision, type PermissionRequest, type TurnEvent, type TurnOptions, type UsageView } from "../agent/driver.js";
 import type { AppDatabase } from "../db/database.js";
 import { nowIso } from "../db/database.js";
-import type { AgentRun, ClaudeAgentClient } from "../claude/agent.js";
-import { operationUuid, resultText, toolItem, transcriptTurns } from "../claude/history.js";
-import { emptyUsage, mergeRateLimit, type UsageView } from "../claude/usage.js";
 import type { AgentModel, AgentProvider, Conversation } from "../types.js";
 import type { ProjectRegistry } from "../projects/registry.js";
 import type { EventHub } from "./event-hub.js";
@@ -22,14 +19,15 @@ type ConversationRow = { id: string; project_id: string; provider: AgentProvider
 type ApprovalRow = { id: string; conversation_id: string; method: string; params: string; status: string; decision: string | null; created_at: string; resolved_at: string | null };
 type QueuedMessageRow = { id: string; conversation_id: string; operation_id: string; request_hash: string; text: string; model: string | null; reasoning_effort: string | null; attachments_json: string; status: string; turn_id: string | null; attempt_count: number; error: string | null; created_at: string; updated_at: string };
 export type QueuedMessage = { id: string; conversationId: string; operationId: string; text: string; attachmentCount: number; status: string; turnId: string | null; attemptCount: number; error: string | null; createdAt: string; updatedAt: string };
-export type AttachmentInput = { id: string; originalName: string; mimeType: string; storedPath: string };
+export type { AttachmentInput } from "../agent/driver.js";
 /** `projectLock` is the project account's model; `projectRoots` are the configured roots whose other projects restricted turns cannot read. */
 export type WorkspaceOptions = { uploadDir: string; legacyHistoryDir: string; maxConcurrentTurns: number; bashSandbox: boolean; contextHandoffPercent?: number; commandApproval?: "all" | "critical"; hostAccess?: "project" | "full"; protectedPaths?: string[]; projectLock?: { model: string; effort: string }; projectRoots?: string[] };
 
 type ApprovalChoice = { token: string; label: string; tone: "primary" | "secondary" | "danger"; description?: string; granted: boolean };
-type PendingApproval = { resolve: (result: PermissionResult) => void; method: string; toolName: string; input: Record<string, unknown>; params: Record<string, unknown>; sessionUpdates: PermissionUpdate[]; conversationId: string; turnId: string };
+type PendingApproval = { resolve: (result: PermissionDecision) => void; method: string; toolName: string; input: Record<string, unknown>; params: Record<string, unknown>; sessionGrants: string[]; conversationId: string; turnId: string };
 type RunContext = {
-  run: AgentRun;
+  /** Null only while the provider is starting the turn. */
+  turn: AgentTurn | null;
   conversationId: string;
   projectId: string;
   turnId: string;
@@ -38,20 +36,11 @@ type RunContext = {
   restricted: boolean;
   finished: boolean;
   interruptRequested: boolean;
-  /** Client UUIDs sent into this run that Claude has not yet reported consuming. */
-  pendingPrompts: Set<string>;
-  streamMessageId: string | null;
-  texts: Map<string, string>;
-  tools: Map<string, { name: string; input: unknown }>;
   attachmentPaths: Map<string, string>;
-  resolvedModel: string | null;
-  contextTokens: number | null;
 };
 
 const newConversationTitle = "New conversation";
 const attachmentManifestTag = "workspace_attachments";
-const inlineImageTypes = new Set(["image/png", "image/jpeg", "image/webp"]);
-const maxInlineImageBytes = 3_750_000;
 const workspaceGuides = new Set(["AGENTS.md", "CLAUDE.md"]);
 const fileTools: Record<string, string> = { Read: "file_path", Edit: "file_path", Write: "file_path", NotebookEdit: "notebook_path", Glob: "path", Grep: "path" };
 
@@ -61,7 +50,6 @@ export class WorkspaceService {
   /** Session-scoped permission rules granted by the user, keyed by conversation. They expire with the service process. */
   private grants = new Map<string, Set<string>>();
   private modelCache: { at: number; models: AgentModel[] } | null = null;
-  private usage: UsageView = emptyUsage();
   private sending = new Set<string>();
   private queueProcessing = new Set<string>();
   private continuing = new Map<string, Promise<{ conversation: Conversation; handoffId: string }>>();
@@ -69,10 +57,10 @@ export class WorkspaceService {
   private uploadRootCache: string[] | null = null;
   private contextHandoffPercent: number;
 
-  constructor(private db: AppDatabase, private projects: ProjectRegistry, private agent: ClaudeAgentClient, private events: EventHub, private tasks: TaskService, private memory: ProjectMemoryService | undefined, private options: WorkspaceOptions) {
+  constructor(private db: AppDatabase, private projects: ProjectRegistry, private agent: AgentDriver, private events: EventHub, private tasks: TaskService, private memory: ProjectMemoryService | undefined, private options: WorkspaceOptions) {
     this.contextHandoffPercent = options.contextHandoffPercent ?? 80;
     agent.on("status", (status: Record<string, unknown>) => this.events.publish("agent.status", { status: status.status }));
-    agent.on("stderr", (message: string) => log("warn", "claude.stderr", { bytes: Buffer.byteLength(message) }));
+    agent.on("stderr", (message: string) => log("warn", `${agent.provider}.stderr`, { bytes: Buffer.byteLength(message) }));
   }
 
   async initialize(): Promise<void> {
@@ -82,7 +70,7 @@ export class WorkspaceService {
     this.db.run("UPDATE queued_messages SET status='queued',error='Recovered after a service restart',updated_at=? WHERE status='starting'", nowIso());
     await this.memory?.initialize();
     this.lastReadinessProbe = Date.now();
-    try { await this.getModels(true); } catch { this.events.publish("agent.error", { message: "Claude is temporarily unavailable" }); }
+    try { await this.getModels(true); } catch { this.events.publish("agent.error", { message: `${this.agent.displayName} is temporarily unavailable` }); }
     await this.processAllQueued();
   }
 
@@ -92,7 +80,7 @@ export class WorkspaceService {
     return { ready: status === "ready", status };
   }
 
-  /** Stops every Claude child. Turn state is left for the next start-up to mark interrupted. */
+  /** Stops every agent process. Turn state is left for the next start-up to mark interrupted. */
   async shutdown(): Promise<void> {
     for (const context of this.runs.values()) context.finished = true;
     this.runs.clear();
@@ -133,8 +121,8 @@ export class WorkspaceService {
     await this.memory?.ensureProject(projectId);
     const id = randomUUID();
     const now = nowIso();
-    this.db.run("INSERT INTO conversations (id,project_id,provider,restricted,title,model,reasoning_effort,status,created_at,updated_at) VALUES (?,?,'claude',?,?,?,?,'idle',?,?)",
-      id, projectId, restricted ? 1 : 0, (title?.trim() || newConversationTitle).slice(0, 160), selection.model, selection.effort, now, now);
+    this.db.run("INSERT INTO conversations (id,project_id,provider,restricted,title,model,reasoning_effort,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'idle',?,?)",
+      id, projectId, this.agent.provider, restricted ? 1 : 0, (title?.trim() || newConversationTitle).slice(0, 160), selection.model, selection.effort, now, now);
     return this.getConversation(id)!;
   }
 
@@ -235,7 +223,7 @@ export class WorkspaceService {
       if (existing.conversation_id !== id || existing.request_hash !== requestHash) throw new HttpError("Queue operation ID was already used for different content", 409);
       return mapQueuedMessage(existing);
     }
-    if (!conversation.activeTurnId) throw new HttpError("Queue next is available while Claude is working", 409);
+    if (!conversation.activeTurnId) throw new HttpError(`Queue next is available while ${this.agent.displayName} is working`, 409);
     const now = nowIso(), queueId = randomUUID();
     this.db.run("INSERT INTO queued_messages (id,conversation_id,operation_id,request_hash,text,model,reasoning_effort,attachments_json,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?, 'queued',?,?)",
       queueId, id, operationId, requestHash, text.trim(), model ?? null, reasoningEffort ?? null, JSON.stringify(attachments), now, now);
@@ -265,7 +253,7 @@ export class WorkspaceService {
     }
     const current = this.getConversation(id)!;
     const context = this.runs.get(id);
-    if (current.activeTurnId !== expectedTurnId || !context || context.finished || context.turnId !== expectedTurnId) throw new HttpError("The active turn changed before the steer could be applied", 409);
+    if (current.activeTurnId !== expectedTurnId || !context?.turn || context.finished || context.turnId !== expectedTurnId) throw new HttpError("The active turn changed before the steer could be applied", 409);
     if (this.sending.has(owner.projectId)) throw new HttpError("Another message operation is already starting in this project", 409);
     if (!existing) {
       const now = nowIso();
@@ -275,10 +263,7 @@ export class WorkspaceService {
     try {
       await this.memory?.record({ projectId: owner.projectId, conversationId: id, taskId: this.tasks.forConversation(id)?.id, kind: "turn.steered", title: "User steered the active turn", detail: text.trim(), status: "observed", source: "steering user message" });
       this.rememberAttachments(context, attachments);
-      const uuid = operationUuid(operationId);
-      context.pendingPrompts.add(uuid);
-      // `next` folds the message into the running turn between tool rounds.
-      context.run.send({ ...(await this.userMessage(text, attachments, uuid)), priority: "next" });
+      await context.turn.steer(this.prompt(text, attachments, operationUuid(operationId)));
       this.db.run("UPDATE message_operations SET status='started',turn_id=?,error=NULL,updated_at=? WHERE id=?", expectedTurnId, nowIso(), operationId);
       this.events.publish("user.message", { conversationId: id, turnId: expectedTurnId, text: text.trim(), attachments: publicAttachments(id, attachments), steered: true });
       return { conversation: this.getConversation(id)!, turnId: expectedTurnId, operationId };
@@ -343,10 +328,10 @@ export class WorkspaceService {
     validateMessageText(text);
     const current = this.getConversation(id);
     if (!current) throw new HttpError("Conversation not found", 404);
-    if (current.provider !== "claude") throw new HttpError("This conversation ran on Codex and is read-only. Use Continue fresh to carry its handoff into a Claude conversation.", 409);
+    if (current.provider !== this.agent.provider) throw new HttpError(`This conversation ran on ${providerNames[current.provider]} and is read-only. Use Continue fresh to carry its handoff into a ${this.agent.displayName} conversation.`, 409);
     if (current.status === "archived") throw new HttpError("This conversation is archived", 409);
     if (current.activeTurnId || this.runs.has(id)) throw new HttpError("A turn is already running for this conversation", 409);
-    if (this.runs.size >= this.options.maxConcurrentTurns) throw new HttpError(`Claude is already working on ${this.runs.size} turn${this.runs.size === 1 ? "" : "s"} in other projects. Wait for it to finish, stop it, or queue this message.`, 409);
+    if (this.runs.size >= this.options.maxConcurrentTurns) throw new HttpError(`${this.agent.displayName} is already working on ${this.runs.size} turn${this.runs.size === 1 ? "" : "s"} in other projects. Wait for it to finish, stop it, or queue this message.`, 409);
     const selection = await this.selectionFor(current, model, reasoningEffort);
     const project = this.projects.get(current.projectId);
     if (!project) throw new HttpError("Conversation project is unavailable", 409);
@@ -355,75 +340,67 @@ export class WorkspaceService {
     await this.tasks.prepareAgent(id);
     const cwd = await this.projects.ensureCurrent(project);
     const memory = await this.memory?.contextPacket(project.id, current.handoffId);
-    const row = this.row(id)!;
-    const sessionId = row.claude_session_id ?? randomUUID();
-    const resume = Boolean(row.claude_session_id) && await this.agent.sessionExists(sessionId, cwd).catch(() => false);
     const turnId = operationUuid(operationId);
     const conversationUploads = path.join(this.options.uploadDir, current.projectId, id);
-    const context: RunContext = {
-      run: undefined as unknown as AgentRun, conversationId: id, projectId: current.projectId, turnId, cwd, restricted: current.restricted, finished: false, interruptRequested: false,
-      pendingPrompts: new Set([turnId]), streamMessageId: null, texts: new Map(), tools: new Map(), attachmentPaths: new Map(), resolvedModel: null, contextTokens: null,
-    };
+    const context: RunContext = { turn: null, conversationId: id, projectId: current.projectId, turnId, cwd, restricted: current.restricted, finished: false, interruptRequested: false, attachmentPaths: new Map() };
     await this.loadConversationAttachments(context);
     this.rememberAttachments(context, attachments);
-    const initial = await this.userMessage(text, attachments, turnId);
-    context.run = this.agent.start({
-      cwd, sessionId, resume, model: selection.model, effort: selection.effort === "default" ? null : selection.effort,
-      systemPromptAppend: this.instructions(cwd, memory?.text, current.restricted), canUseTool: this.permissionHandler(context),
+    const options: TurnOptions = {
+      cwd, sessionId: sessionIdOf(this.row(id)!), model: selection.model, effort: selection.effort === "default" ? null : selection.effort,
+      instructions: this.instructions(cwd, memory?.text, current.restricted), requestPermission: this.permissionHandler(context),
       allowRules: [...(this.grants.get(id) ?? [])], attachmentReadDir: await existingDirectory(conversationUploads),
       ...(current.restricted ? { confinement: { denyPaths: await this.otherProjectPaths(cwd) } } : {}),
-    });
+    };
     this.runs.set(id, context);
-    try { context.run.send(initial); }
-    catch (error) { this.runs.delete(id); this.agent.release(context.run); throw error; }
+    let turn: AgentTurn;
+    try { turn = await this.agent.startTurn(options, this.prompt(text, attachments, turnId)); }
+    catch (error) { this.runs.delete(id); throw error; }
+    context.turn = turn;
     const now = nowIso();
-    this.db.run("UPDATE conversations SET claude_session_id=?,model=?,reasoning_effort=?,active_turn_id=?,status='active',title=CASE WHEN title IN (?,'New Codex conversation') THEN ? ELSE title END,updated_at=? WHERE id=?",
-      sessionId, selection.model, selection.effort, turnId, newConversationTitle, text.trim().replace(/\s+/g, " ").slice(0, 80), now, id);
+    this.db.run(`UPDATE conversations SET ${sessionColumn(this.agent.provider)}=?,model=?,reasoning_effort=?,active_turn_id=?,status='active',title=CASE WHEN title IN (?,'New Codex conversation') THEN ? ELSE title END,updated_at=? WHERE id=?`,
+      turn.sessionId, selection.model, selection.effort, turnId, newConversationTitle, text.trim().replace(/\s+/g, " ").slice(0, 80), now, id);
     if (memory) this.db.run("UPDATE conversations SET memory_revision=? WHERE id=?", memory.revision, id);
     this.tasks.agentStarted(id);
     this.events.publish("agent.event", { conversationId: id, method: "turn/started", params: { turnId, turn: { id: turnId, status: "inProgress" } } });
     this.events.publish("user.message", { conversationId: id, turnId, text: text.trim(), attachments: publicAttachments(id, attachments) });
-    void this.memory?.record({ projectId: current.projectId, conversationId: id, taskId: this.tasks.forConversation(id)?.id, kind: "turn.started", title: "Claude started work", detail: `Turn: ${turnId}`, status: "observed" }).catch(() => undefined);
-    void this.consume(context);
+    void this.memory?.record({ projectId: current.projectId, conversationId: id, taskId: this.tasks.forConversation(id)?.id, kind: "turn.started", title: `${this.agent.displayName} started work`, detail: `Turn: ${turnId}`, status: "observed" }).catch(() => undefined);
+    void this.consume(context, turn);
     return { conversation: this.getConversation(id)!, turnId };
   }
 
   private async transcriptHasOperation(conversation: Conversation, operationId: string): Promise<boolean> {
     const row = this.row(conversation.id);
+    const sessionId = row?.provider === this.agent.provider ? sessionIdOf(row) : null;
     const project = this.projects.get(conversation.projectId);
-    if (!row?.claude_session_id || !project) return false;
-    try {
-      const uuid = operationUuid(operationId);
-      return (await this.agent.transcript(row.claude_session_id, await this.projects.ensureCurrent(project))).some(entry => entry.type === "user" && entry.uuid === uuid);
-    } catch (error) { throw new HttpError(`The previous send could not be reconciled: ${error instanceof Error ? error.message : "history is unavailable"}`, 409); }
+    if (!sessionId || !project) return false;
+    try { return await this.agent.hasPrompt(sessionId, await this.projects.ensureCurrent(project), operationUuid(operationId)); } catch (error) { throw new HttpError(`The previous send could not be reconciled: ${error instanceof Error ? error.message : "history is unavailable"}`, 409); }
   }
 
   async interrupt(id: string): Promise<void> {
     const conversation = this.getConversation(id);
     const context = this.runs.get(id);
-    if (!conversation?.activeTurnId || !context || context.finished) throw new HttpError("No active turn", 409);
+    if (!conversation?.activeTurnId || !context?.turn || context.finished) throw new HttpError("No active turn", 409);
     context.interruptRequested = true;
     this.expireApprovals(id, "The user stopped this turn.");
     // A stuck child must not hold the project; the transcript keeps whatever was already accepted.
     const fallback = setTimeout(() => void this.finishTurn(context, "interrupted", null), 15_000);
     fallback.unref();
-    try { await context.run.interrupt(); }
-    catch (error) { log("warn", "claude.interrupt_failed", { errorName: error instanceof Error ? error.name : "unknown" }); await this.finishTurn(context, "interrupted", null); }
+    try { await context.turn.interrupt(); }
+    catch (error) { log("warn", `${this.agent.provider}.interrupt_failed`, { errorName: error instanceof Error ? error.name : "unknown" }); await this.finishTurn(context, "interrupted", null); }
   }
 
   async history(id: string, cursor?: string): Promise<unknown> {
     const conversation = this.getConversation(id);
     if (!conversation) throw new HttpError("Conversation not found", 404);
     const offset = decodeHistoryCursor(cursor);
-    if (conversation.provider === "codex") return this.legacyHistory(conversation, offset);
-    const row = this.row(id)!;
+    if (conversation.provider !== this.agent.provider) return this.legacyHistory(conversation, offset);
+    const sessionId = sessionIdOf(this.row(id)!);
     const project = this.projects.get(conversation.projectId, false);
-    if (!row.claude_session_id || !project) return { thread: { id, turns: [] }, nextCursor: null, paginated: true };
+    if (!sessionId || !project) return { thread: { id, turns: [] }, nextCursor: null, paginated: true };
     const cwd = await this.projects.ensureCurrent(project);
-    const transcript = await this.agent.transcript(row.claude_session_id, cwd).catch(() => []);
     const steers = new Set(this.db.all<{ id: string; turn_id: string | null }>("SELECT id,turn_id FROM message_operations WHERE conversation_id=? AND status='started'", id)
       .map(item => ({ uuid: operationUuid(item.id), turnId: item.turn_id })).filter(item => item.turnId && item.turnId !== item.uuid).map(item => item.uuid));
-    const turns = transcriptTurns(transcript, steers);
+    const turns = await this.agent.history(sessionId, cwd, steers).catch(() => []);
     const page = pageNewestFirst(turns, offset);
     return this.sanitizeHistory(id, { thread: { id, turns: page.turns }, nextCursor: page.nextCursor, paginated: true });
   }
@@ -474,8 +451,8 @@ export class WorkspaceService {
     if (this.db.get("SELECT id FROM approvals WHERE conversation_id=? AND status='pending' LIMIT 1", id)) throw new HttpError("Resolve the pending approval before continuing", 409);
     if (!this.memory) throw new HttpError("Project memory is not configured", 503);
     const handoff = await this.memory.createHandoff(id);
-    // A Codex conversation's model choice does not exist in Claude; its successor starts on Claude's default.
-    const selection = source.restricted ? await this.selectionFor(source) : source.provider === "claude" ? await this.validateModel(source.model ?? undefined, source.reasoningEffort ?? undefined).catch(() => this.validateModel()) : await this.validateModel();
+    // Another provider's model choice does not exist here; its successor starts on the active provider's default.
+    const selection = source.restricted ? await this.selectionFor(source) : source.provider === this.agent.provider ? await this.validateModel(source.model ?? undefined, source.reasoningEffort ?? undefined).catch(() => this.validateModel()) : await this.validateModel();
     const nextId = randomUUID();
     const now = nowIso();
     this.db.raw.exec("BEGIN IMMEDIATE");
@@ -489,8 +466,8 @@ export class WorkspaceService {
       }
       if (this.db.get<{ active_turn_id: string | null }>("SELECT active_turn_id FROM conversations WHERE id=?", source.id)?.active_turn_id) throw new HttpError("A turn started while the handoff was being prepared. Wait for it to finish or stop it first.", 409);
       if (this.db.get("SELECT id FROM queued_messages WHERE conversation_id=? AND status='starting' LIMIT 1", source.id)) throw new HttpError("A queued follow-up is starting. Wait for it before continuing.", 409);
-      this.db.run("INSERT INTO conversations (id,project_id,provider,restricted,title,model,reasoning_effort,status,predecessor_conversation_id,handoff_id,memory_revision,created_at,updated_at) VALUES (?,?,'claude',?,?,?,?,'idle',?,?,?,?,?)",
-        nextId, source.projectId, source.restricted ? 1 : 0, continuationTitle(source.title), selection.model, selection.effort, source.id, handoff.id, handoff.revision, now, now);
+      this.db.run("INSERT INTO conversations (id,project_id,provider,restricted,title,model,reasoning_effort,status,predecessor_conversation_id,handoff_id,memory_revision,created_at,updated_at) VALUES (?,?,?,?,?,?,?,'idle',?,?,?,?,?)",
+        nextId, source.projectId, this.agent.provider, source.restricted ? 1 : 0, continuationTitle(source.title), selection.model, selection.effort, source.id, handoff.id, handoff.revision, now, now);
       this.db.run("UPDATE conversations SET successor_conversation_id=?,updated_at=? WHERE id=?", nextId, now, source.id);
       this.db.run("UPDATE project_tasks SET conversation_id=?,updated_at=? WHERE conversation_id=? AND status NOT IN ('completed','discarded')", nextId, now, source.id);
       this.db.run("UPDATE queued_messages SET conversation_id=?,updated_at=? WHERE conversation_id=? AND status IN ('queued','failed')", nextId, now, source.id);
@@ -501,7 +478,7 @@ export class WorkspaceService {
       try { this.db.raw.exec("ROLLBACK"); } catch {}
       throw error;
     }
-    await this.memory.record({ projectId: source.projectId, conversationId: nextId, taskId: this.tasks.forConversation(nextId)?.id, kind: "conversation.continued", title: "Continued in a fresh conversation", detail: `Previous conversation: ${source.id}${source.provider === "codex" ? " (Codex, read-only)" : ""}\nHandoff: ${handoff.id}`, status: "verified" });
+    await this.memory.record({ projectId: source.projectId, conversationId: nextId, taskId: this.tasks.forConversation(nextId)?.id, kind: "conversation.continued", title: "Continued in a fresh conversation", detail: `Previous conversation: ${source.id}${source.provider !== this.agent.provider ? ` (${providerNames[source.provider]}, read-only)` : ""}\nHandoff: ${handoff.id}`, status: "verified" });
     const conversation = this.getConversation(nextId)!;
     this.events.publish("conversation.continued", { fromConversationId: source.id, conversation, handoffId: handoff.id });
     return { conversation, handoffId: handoff.id };
@@ -509,12 +486,12 @@ export class WorkspaceService {
 
   async getModels(force = false): Promise<AgentModel[]> {
     if (!force && this.modelCache && Date.now() - this.modelCache.at < 30 * 60_000) return this.modelCache.models;
-    const models = (await this.agent.models(force)).map(mapModel);
+    const models = await this.agent.models(force);
     this.modelCache = { at: Date.now(), models };
     return models;
   }
 
-  getQuota(): UsageView { return this.usage; }
+  getQuota(): UsageView { return this.agent.usage; }
 
   approvalConversationId(id: string): string | null { return this.db.get<{ conversation_id: string }>("SELECT conversation_id FROM approvals WHERE id=?", id)?.conversation_id ?? null; }
 
@@ -537,7 +514,7 @@ export class WorkspaceService {
     const result = permissionResult(pending, decision, response);
     if (decision === "acceptForSession") {
       const rules = this.grants.get(pending.conversationId) ?? new Set<string>();
-      for (const update of pending.sessionUpdates) if (update.type === "addRules") for (const rule of update.rules) rules.add(rule.ruleContent ? `${rule.toolName}(${rule.ruleContent})` : rule.toolName);
+      for (const rule of pending.sessionGrants) rules.add(rule);
       this.grants.set(pending.conversationId, rules);
     }
     pending.resolve(result);
@@ -576,16 +553,10 @@ Act as the project's proactive senior engineer. Before starting, if the request 
 Before finishing, run the smallest relevant checks and inspect their results. Never claim that a build, test, deployment, merge, or service succeeded without evidence. A progress update is not completion. If blocked, state the exact blocker and remaining work. Read .codex/INDEX.md, PROJECT.md, STATE.md, and DECISIONS.md when present; the workspace keeps that project memory directory name for every agent. It updates generated state and journals on every prompt and lifecycle event; use them to avoid repeated discovery while verifying revision-sensitive facts from the current files. When work reveals durable project facts or architectural decisions, update .codex/PROJECT.md or .codex/DECISIONS.md concisely before finishing. Do not manually edit generated INDEX.md, STATE.md, runs, or handoffs. Never store secrets in project knowledge, and conserve tokens by searching narrowly and reading only relevant files.${memory ? `\n\n<workspace_project_memory>\n${memory}\n</workspace_project_memory>` : ""}`;
   }
 
-  private async userMessage(text: string, attachments: AttachmentInput[], uuid: string): Promise<SDKUserMessage> {
-    // Explicit server-resolved paths stay in the canonical prompt so follow-up turns can read them too.
+  /** Explicit server-resolved paths stay in the canonical prompt so follow-up turns can read the uploads too. */
+  private prompt(text: string, attachments: AttachmentInput[], uuid: string): AgentPrompt {
     const manifest = attachments.length ? `\n\n<${attachmentManifestTag}>\n${JSON.stringify(attachments.map(item => ({ id: item.id, name: item.originalName, path: item.storedPath, mimeType: item.mimeType })))}\n</${attachmentManifestTag}>` : "";
-    const content: Array<Record<string, unknown>> = [{ type: "text", text: text.trim() + manifest }];
-    for (const attachment of attachments) {
-      if (!inlineImageTypes.has(attachment.mimeType)) continue;
-      const info = await stat(attachment.storedPath);
-      if (info.size <= maxInlineImageBytes) content.push({ type: "image", source: { type: "base64", media_type: attachment.mimeType, data: (await readFile(attachment.storedPath)).toString("base64") } });
-    }
-    return { type: "user", message: { role: "user", content } as unknown as SDKUserMessage["message"], parent_tool_use_id: null, uuid: uuid as SDKUserMessage["uuid"] };
+    return { uuid, text: text.trim() + manifest, attachments };
   }
 
   private async loadConversationAttachments(context: RunContext): Promise<void> {
@@ -599,16 +570,17 @@ Before finishing, run the smallest relevant checks and inspect their results. Ne
 
   private rememberAttachments(context: RunContext, attachments: AttachmentInput[]): void { for (const item of attachments) context.attachmentPaths.set(item.storedPath, item.id); }
 
-  private permissionHandler(context: RunContext): CanUseTool {
-    return async (toolName, input, options) => {
-      if (context.finished || options.signal.aborted) return { behavior: "deny", message: "This turn has ended.", interrupt: true };
+  private permissionHandler(context: RunContext): TurnOptions["requestPermission"] {
+    return async request => {
+      const { toolName, input } = request;
+      if (context.finished || request.signal.aborted) return { behavior: "deny", message: "This turn has ended.", interrupt: true };
       // Reading the conversation's own verified uploads is the purpose of attaching them; every other request is reviewed by the user.
       if (toolName === "Read" && typeof input.file_path === "string" && path.isAbsolute(input.file_path)) {
         const actual = await realpath(input.file_path).catch(() => null);
         const attachmentId = actual ? context.attachmentPaths.get(actual) : undefined;
         if (attachmentId) {
           audit(this.db, "agent.attachment_read", { targetType: "attachment", targetId: attachmentId, details: { conversationId: context.conversationId } });
-          return { behavior: "allow", updatedInput: input };
+          return { behavior: "allow" };
         }
       }
       if (context.restricted) {
@@ -622,29 +594,29 @@ Before finishing, run the smallest relevant checks and inspect their results. Ne
         const reason = criticalReason(toolName, input, { cwd: context.cwd, protectedPaths: this.options.protectedPaths ?? [], hostAccess: context.restricted ? "project" : this.options.hostAccess });
         if (!reason) {
           audit(this.db, "agent.tool_auto_approved", { targetType: "conversation", targetId: context.conversationId, details: { tool: toolName, command: typeof input.command === "string" ? input.command.slice(0, 500) : undefined, path: typeof input.file_path === "string" ? input.file_path.slice(0, 500) : undefined } });
-          return { behavior: "allow", updatedInput: input };
+          return { behavior: "allow" };
         }
-        return this.requestApproval(context, toolName, input, { ...options, decisionReason: `Critical: ${reason}` });
+        return this.requestApproval(context, { ...request, reason: `Critical: ${reason}` });
       }
-      return this.requestApproval(context, toolName, input, options);
+      return this.requestApproval(context, request);
     };
   }
 
-  private requestApproval(context: RunContext, toolName: string, input: Record<string, unknown>, options: Parameters<CanUseTool>[2]): Promise<PermissionResult> {
+  private requestApproval(context: RunContext, request: PermissionRequest): Promise<PermissionDecision> {
     const id = randomUUID();
-    const method = toolName === "AskUserQuestion" ? "claude/askUserQuestion" : "claude/toolPermission";
-    const sessionUpdates = options.suppressAlwaysAllowRule ? [] : sessionScoped(options.suggestions ?? []);
-    const params = publicApprovalParams(method, toolName, input, options, context.cwd, sessionUpdates);
-    const pending: PendingApproval = { resolve: () => undefined, method, toolName, input, params, sessionUpdates, conversationId: context.conversationId, turnId: context.turnId };
-    const promise = new Promise<PermissionResult>(resolve => { pending.resolve = resolve; });
+    // Method names predate provider support; the browser keys approval cards on them.
+    const method = request.toolName === "AskUserQuestion" ? "claude/askUserQuestion" : "claude/toolPermission";
+    const params = publicApprovalParams(method, request, context.cwd);
+    const pending: PendingApproval = { resolve: () => undefined, method, toolName: request.toolName, input: request.input, params, sessionGrants: request.sessionGrants, conversationId: context.conversationId, turnId: context.turnId };
+    const promise = new Promise<PermissionDecision>(resolve => { pending.resolve = resolve; });
     this.approvals.set(id, pending);
-    options.signal.addEventListener("abort", () => { if (this.approvals.has(id)) this.expireApproval(id, "Claude canceled this request."); }, { once: true });
+    request.signal.addEventListener("abort", () => { if (this.approvals.has(id)) this.expireApproval(id, `${this.agent.displayName} canceled this request.`); }, { once: true });
     const row = this.row(context.conversationId);
     this.tasks.markAwaiting(context.conversationId);
     this.db.run("INSERT INTO approvals (id,conversation_id,rpc_request_id,method,params,status,created_at) VALUES (?,?,?,?,?,'pending',?)",
-      id, context.conversationId, JSON.stringify(options.requestId ?? options.toolUseID), method, JSON.stringify(params), nowIso());
+      id, context.conversationId, JSON.stringify(request.requestId), method, JSON.stringify(params), nowIso());
     this.events.publish("approval.requested", { approval: { id, conversationId: context.conversationId, method, params, status: "pending", createdAt: nowIso() } });
-    if (row) void this.memory?.record({ projectId: row.project_id, conversationId: row.id, taskId: this.tasks.forConversation(row.id)?.id, kind: "approval.requested", title: "Claude is waiting for approval", detail: String(params.title ?? toolName), status: "observed" }).catch(() => undefined);
+    if (row) void this.memory?.record({ projectId: row.project_id, conversationId: row.id, taskId: this.tasks.forConversation(row.id)?.id, kind: "approval.requested", title: `${this.agent.displayName} is waiting for approval`, detail: String(params.title ?? request.toolName), status: "observed" }).catch(() => undefined);
     return promise;
   }
 
@@ -661,17 +633,18 @@ Before finishing, run the smallest relevant checks and inspect their results. Ne
     for (const [id, pending] of this.approvals) if (pending.conversationId === conversationId) this.expireApproval(id, message);
   }
 
-  private async consume(context: RunContext): Promise<void> {
+  private async consume(context: RunContext, turn: AgentTurn): Promise<void> {
+    const { displayName: name, provider } = this.agent;
     let failure: string | null = null;
     try {
-      for await (const message of context.run.messages) {
-        await this.onAgentMessage(context, message).catch(error => log("error", "claude.event_failed", { errorName: error instanceof Error ? error.name : "unknown" }));
+      for await (const event of turn.events) {
+        await this.onTurnEvent(context, event).catch(error => log("error", `${provider}.event_failed`, { errorName: error instanceof Error ? error.name : "unknown" }));
         if (context.finished) break;
       }
-      if (!context.finished) failure = "Claude stopped before the turn completed.";
+      if (!context.finished) failure = `${name} stopped before the turn completed.`;
     } catch (error) {
-      failure = error instanceof Error ? error.message.slice(0, 1000) : "Claude stopped unexpectedly.";
-      log("warn", "claude.run_failed", { conversationId: context.conversationId, errorName: error instanceof Error ? error.name : "unknown" });
+      failure = error instanceof Error ? error.message.slice(0, 1000) : `${name} stopped unexpectedly.`;
+      log("warn", `${provider}.run_failed`, { conversationId: context.conversationId, errorName: error instanceof Error ? error.name : "unknown" });
     }
     if (!context.finished) await this.finishTurn(context, context.interruptRequested ? "interrupted" : "failed", context.interruptRequested ? null : failure);
   }
@@ -680,102 +653,51 @@ Before finishing, run the smallest relevant checks and inspect their results. Ne
     this.events.publish("agent.event", { conversationId: context.conversationId, method, params: this.sanitizeHistory(context.conversationId, { turnId: context.turnId, ...params }) });
   }
 
-  private async onAgentMessage(context: RunContext, message: SDKMessage): Promise<void> {
-    const record = (event: Parameters<ProjectMemoryService["record"]>[0]) => this.memory?.record(event).catch(() => undefined);
+  private async onTurnEvent(context: RunContext, event: TurnEvent): Promise<void> {
+    const name = this.agent.displayName;
+    const record = (entry: Parameters<ProjectMemoryService["record"]>[0]) => this.memory?.record(entry).catch(() => undefined);
     const base = { projectId: context.projectId, conversationId: context.conversationId, taskId: this.tasks.forConversation(context.conversationId)?.id };
-    if (message.type === "rate_limit_event") {
-      this.usage = mergeRateLimit(this.usage, message.rate_limit_info);
-      this.events.publish("quota.updated", { quota: this.usage });
-      return;
-    }
-    if (message.type === "system") {
-      if (message.subtype === "init") context.resolvedModel = message.model;
-      if (message.subtype === "compact_boundary") {
+    switch (event.type) {
+      case "feed": this.publishEvent(context, event.method, event.params); return;
+      case "usage": this.events.publish("quota.updated", { quota: event.usage }); return;
+      case "compacted": {
         const now = nowIso();
         this.db.run("UPDATE conversations SET context_state='compacted',compacted_at=?,updated_at=? WHERE id=?", now, now, context.conversationId);
-        await record({ ...base, kind: "context.compacted", title: "Claude compacted the conversation context", status: "observed" });
+        await record({ ...base, kind: "context.compacted", title: `${name} compacted the conversation context`, status: "observed" });
         this.events.publish("context.updated", { conversationId: context.conversationId, state: "compacted", compactedAt: now });
-        this.publishEvent(context, "item/completed", { item: { type: "contextCompaction", id: message.uuid } });
+        this.publishEvent(context, "item/completed", { item: { type: "contextCompaction", id: event.itemId } });
+        return;
       }
-      if (message.subtype === "api_retry") this.publishEvent(context, "agent/notice", { key: `retry-${context.turnId}`, text: `Claude's API request is being retried (attempt ${message.attempt} of ${message.max_retries}).` });
-      return;
-    }
-    if ("parent_tool_use_id" in message && message.parent_tool_use_id) return;
-    if (message.type === "stream_event") {
-      const event = message.event as { type: string; message?: { id?: string }; delta?: { type?: string; text?: string } };
-      if (event.type === "message_start") context.streamMessageId = event.message?.id ?? null;
-      if (event.type === "content_block_delta" && event.delta?.type === "text_delta" && event.delta.text && context.streamMessageId) {
-        const itemId = `${context.streamMessageId}:text`;
-        context.texts.set(itemId, (context.texts.get(itemId) ?? "") + event.delta.text);
-        this.publishEvent(context, "item/agentMessage/delta", { itemId, delta: event.delta.text });
-      }
-      return;
-    }
-    if (message.type === "assistant") {
-      const blocks = Array.isArray(message.message.content) ? message.message.content as Array<{ type: string; text?: string; id?: string; name?: string; input?: unknown }> : [];
-      const usage = message.message.usage as { input_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number; output_tokens?: number } | undefined;
-      if (usage) context.contextTokens = finiteNonNegative(usage.input_tokens) + finiteNonNegative(usage.cache_creation_input_tokens) + finiteNonNegative(usage.cache_read_input_tokens) + finiteNonNegative(usage.output_tokens);
-      if (message.error) this.publishEvent(context, "error", { error: { message: assistantError(message.error) } });
-      for (const block of blocks) {
-        if (block.type === "text" && block.text) {
-          const itemId = `${message.message.id}:text`;
-          const completed = `${context.texts.get(`${itemId}#done`) ?? ""}${block.text}`;
-          context.texts.set(`${itemId}#done`, completed);
-          context.texts.set(itemId, completed);
-          this.publishEvent(context, "item/completed", { item: { type: "agentMessage", id: itemId, text: completed } });
-        } else if (block.type === "tool_use" && block.id && block.name) {
-          context.tools.set(block.id, { name: block.name, input: block.input });
-          this.publishEvent(context, "item/started", { item: toolItem(block.id, block.name, block.input, "inProgress") });
-        }
-      }
-      return;
-    }
-    if (message.type === "user") {
-      const blocks = Array.isArray(message.message.content) ? message.message.content as Array<{ type: string; tool_use_id?: string; content?: unknown; is_error?: boolean }> : [];
-      for (const block of blocks) {
-        if (block.type !== "tool_result" || !block.tool_use_id) continue;
-        const call = context.tools.get(block.tool_use_id);
-        if (!call) continue;
-        const status = block.is_error ? "failed" : "completed";
-        const output = resultText(block.content).slice(0, 100_000);
-        this.publishEvent(context, "item/completed", { item: toolItem(block.tool_use_id, call.name, call.input, status, output) });
-        const args = (call.input ?? {}) as Record<string, unknown>;
-        if (call.name === "Bash") await record({ ...base, kind: "progress.command", title: `Command ${status}`, detail: typeof args.command === "string" ? args.command : null, status: status === "completed" ? "observed" : "proposed" });
-        if (["Edit", "Write", "NotebookEdit"].includes(call.name) && status === "completed") {
+      case "progress":
+        if (event.kind === "command") await record({ ...base, kind: "progress.command", title: `Command ${event.status}`, detail: event.detail, status: event.status === "completed" ? "observed" : "proposed" });
+        if (event.kind === "files") {
           this.tasks.markFilesChanged(context.conversationId);
-          await record({ ...base, kind: "progress.files", title: "Claude updated files", detail: String(args.file_path ?? args.notebook_path ?? "file"), status: "observed" });
+          await record({ ...base, kind: "progress.files", title: `${name} updated files`, detail: event.detail, status: "observed" });
         }
-        if (call.name === "TodoWrite") await record({ ...base, kind: "progress.plan", title: "Claude updated its plan", detail: JSON.stringify(args.todos ?? []), status: "proposed" });
-      }
-      return;
-    }
-    if (message.type === "result") {
-      const consumed = message.user_message_uuids ?? (message.user_message_uuid ? [message.user_message_uuid] : null);
-      // A CLI that does not echo prompt UUIDs cannot be reconciled; rely on queued_turn_count alone.
-      if (!consumed) context.pendingPrompts.clear();
-      else for (const uuid of consumed) context.pendingPrompts.delete(uuid);
-      const window = contextWindow(message.modelUsage, context.resolvedModel);
-      if (context.contextTokens && window) {
-        const state = (context.contextTokens / window) * 100 >= this.contextHandoffPercent ? "approaching" : "healthy";
+        if (event.kind === "plan") await record({ ...base, kind: "progress.plan", title: `${name} updated its plan`, detail: event.detail, status: "proposed" });
+        return;
+      case "context": {
+        const state = (event.usedTokens / event.windowTokens) * 100 >= this.contextHandoffPercent ? "approaching" : "healthy";
         const current = this.row(context.conversationId)?.context_state;
         const next = current === "compacted" && state === "healthy" ? "compacted" : state;
-        this.db.run("UPDATE conversations SET context_used_tokens=?,context_window_tokens=?,context_state=?,updated_at=? WHERE id=?", context.contextTokens, window, next, nowIso(), context.conversationId);
-        this.events.publish("context.updated", { conversationId: context.conversationId, usedTokens: context.contextTokens, windowTokens: window, state: next });
+        this.db.run("UPDATE conversations SET context_used_tokens=?,context_window_tokens=?,context_state=?,updated_at=? WHERE id=?", event.usedTokens, event.windowTokens, next, nowIso(), context.conversationId);
+        this.events.publish("context.updated", { conversationId: context.conversationId, usedTokens: event.usedTokens, windowTokens: event.windowTokens, state: next });
+        return;
       }
-      const errorText = message.subtype === "success" ? (message.is_error ? message.result : null) : message.errors.filter(item => !item.startsWith("[ede_diagnostic]")).join("\n") || `Claude stopped: ${message.subtype}`;
-      if (errorText && /prompt is too long|context (?:window|limit)/i.test(errorText)) {
+      case "contextExceeded":
         this.db.run("UPDATE conversations SET context_state='exceeded',updated_at=? WHERE id=?", nowIso(), context.conversationId);
-        await record({ ...base, kind: "context.exceeded", title: "Conversation context limit was reached", detail: errorText, status: "observed" });
+        await record({ ...base, kind: "context.exceeded", title: "Conversation context limit was reached", detail: event.detail, status: "observed" });
         this.events.publish("context.updated", { conversationId: context.conversationId, state: "exceeded" });
+        return;
+      case "summary":
+        this.tasks.setSummaryByConversation(context.conversationId, event.text);
+        await record({ ...base, kind: "knowledge.agent_summary", title: `${name} reported progress or results`, detail: event.text, status: "observed", source: "final agent message" });
+        return;
+      case "finished": {
+        const status = context.interruptRequested ? "interrupted" : event.ok ? "completed" : "failed";
+        await this.finishTurn(context, status, status === "failed" ? event.error : null);
+        return;
       }
-      if (message.subtype === "success" && !message.is_error && message.result) {
-        this.tasks.setSummaryByConversation(context.conversationId, message.result);
-        await record({ ...base, kind: "knowledge.agent_summary", title: "Claude reported progress or results", detail: message.result, status: "observed", source: "final agent message" });
-      }
-      // More prompts are waiting (a steer that arrived after the last tool round): Claude runs them before the turn ends.
-      if ((message.queued_turn_count ?? 0) > 0 || (context.pendingPrompts.size > 0 && !context.interruptRequested && message.subtype === "success")) return;
-      const status = context.interruptRequested ? "interrupted" : message.subtype === "success" && !message.is_error ? "completed" : "failed";
-      await this.finishTurn(context, status, status === "failed" ? errorText : null);
     }
   }
 
@@ -783,14 +705,14 @@ Before finishing, run the smallest relevant checks and inspect their results. Ne
     if (context.finished) return;
     context.finished = true;
     if (this.runs.get(context.conversationId) === context) this.runs.delete(context.conversationId);
-    this.agent.release(context.run);
+    context.turn?.close();
     this.expireApprovals(context.conversationId, "This turn has ended.");
     this.db.run("UPDATE conversations SET active_turn_id=NULL,status=?,updated_at=? WHERE id=? AND (active_turn_id=? OR active_turn_id IS NULL)", status, nowIso(), context.conversationId, context.turnId);
     try { await this.tasks.agentCompleted(context.conversationId, status === "completed"); }
     catch { this.events.publish("agent.error", { conversationId: context.conversationId, message: "Work status could not be recorded" }); }
     const task = this.tasks.forConversation(context.conversationId);
-    const taskDetail = task ? [`Work state: ${task.status}`, task.finalSummary, task.error ? `Error: ${task.error}` : null, error ? `Claude error: ${error}` : null].filter(Boolean).join("\n") : null;
-    await this.memory?.record({ projectId: context.projectId, conversationId: context.conversationId, taskId: task?.id, kind: "turn.completed", title: `Claude turn ${status}`, detail: taskDetail, status: task?.status === "failed" ? "observed" : "verified" }).catch(() => undefined);
+    const taskDetail = task ? [`Work state: ${task.status}`, task.finalSummary, task.error ? `Error: ${task.error}` : null, error ? `${this.agent.displayName} error: ${error}` : null].filter(Boolean).join("\n") : null;
+    await this.memory?.record({ projectId: context.projectId, conversationId: context.conversationId, taskId: task?.id, kind: "turn.completed", title: `${this.agent.displayName} turn ${status}`, detail: taskDetail, status: task?.status === "failed" ? "observed" : "verified" }).catch(() => undefined);
     this.publishEvent(context, "turn/completed", { turn: { id: context.turnId, status, ...(error ? { error: { message: error } } : {}) } });
     const timer = setTimeout(() => void this.processAllQueued().catch(failure => {
       log("error", "queue.process_failed", { projectId: context.projectId, errorName: failure instanceof Error ? failure.name : "unknown" });
@@ -799,7 +721,7 @@ Before finishing, run the smallest relevant checks and inspect their results. Ne
     timer.unref();
   }
 
-  /** A finished turn frees a global Claude slot, so any project with queued work may proceed. */
+  /** A finished turn frees a global agent slot, so any project with queued work may proceed. */
   private async processAllQueued(): Promise<void> {
     const queuedProjects = this.db.all<{ project_id: string }>("SELECT c.project_id FROM queued_messages q JOIN conversations c ON c.id=q.conversation_id WHERE q.status='queued' GROUP BY c.project_id ORDER BY MIN(q.created_at)");
     for (const item of queuedProjects) await this.processQueuedProject(item.project_id);
@@ -846,7 +768,7 @@ Before finishing, run the smallest relevant checks and inspect their results. Ne
   private async validateModel(model?: string, effort?: string): Promise<{ model: string; effort: string }> {
     const models = await this.getModels();
     const selected = (model ? models.find((entry) => entry.model === model || entry.resolvedModel === model) : models.find((entry) => entry.isDefault)) ?? (!model ? models[0] : undefined);
-    if (!selected) throw new HttpError("Selected Claude model is unavailable", 400);
+    if (!selected) throw new HttpError(`Selected ${this.agent.displayName} model is unavailable`, 400);
     const supported = selected.supportedReasoningEfforts.map((entry) => entry.reasoningEffort);
     const selectedEffort = effort ?? selected.defaultReasoningEffort;
     if (!supported.includes(selectedEffort)) throw new HttpError("Effort is not supported by the selected model", 400);
@@ -854,31 +776,15 @@ Before finishing, run the smallest relevant checks and inspect their results. Ne
   }
 }
 
-function mapModel(model: ModelInfo): AgentModel {
-  const levels = model.supportsEffort && Array.isArray(model.supportedEffortLevels) ? model.supportedEffortLevels : [];
-  return {
-    id: model.value, model: model.value, displayName: model.displayName || model.value, description: model.description ?? "", resolvedModel: model.resolvedModel ?? null,
-    supportedReasoningEfforts: [{ reasoningEffort: "default", description: "Claude chooses" }, ...levels.map(level => ({ reasoningEffort: level, description: "" }))],
-    defaultReasoningEffort: "default", isDefault: model.value === "default",
-  };
-}
-
-/** "Allow for this conversation" may add allow rules or directories for the session only; it never changes the permission mode or writes settings files. */
-function sessionScoped(suggestions: PermissionUpdate[]): PermissionUpdate[] {
-  return suggestions.flatMap((update): PermissionUpdate[] => {
-    if (update.type === "addRules" && update.behavior === "allow") return [{ ...update, destination: "session" }];
-    return [];
-  });
-}
-
-function publicApprovalParams(method: string, toolName: string, input: Record<string, unknown>, options: Parameters<CanUseTool>[2], cwd: string, sessionUpdates: PermissionUpdate[]): Record<string, unknown> {
+function publicApprovalParams(method: string, request: PermissionRequest, cwd: string): Record<string, unknown> {
+  const { toolName, input } = request;
   const safe: Record<string, unknown> = { toolName, cwd };
   const text = (value: unknown, limit = 2_000) => typeof value === "string" ? value.slice(0, limit) : undefined;
-  if (text(options.title)) safe.title = text(options.title);
-  if (text(options.displayName, 200)) safe.displayName = text(options.displayName, 200);
-  if (text(options.description)) safe.description = text(options.description);
-  if (text(options.decisionReason)) safe.reason = text(options.decisionReason);
-  if (text(options.blockedPath, 4_096)) safe.blockedPath = text(options.blockedPath, 4_096);
+  if (text(request.title)) safe.title = text(request.title);
+  if (text(request.displayName, 200)) safe.displayName = text(request.displayName, 200);
+  if (text(request.description)) safe.description = text(request.description);
+  if (text(request.reason)) safe.reason = text(request.reason);
+  if (text(request.blockedPath, 4_096)) safe.blockedPath = text(request.blockedPath, 4_096);
   if (typeof input.command === "string") safe.command = input.command.slice(0, 20_000);
   for (const key of ["file_path", "notebook_path", "path"]) if (typeof input[key] === "string") safe.path = (input[key] as string).slice(0, 4_096);
   if (typeof input.host === "string") safe.host = input.host.slice(0, 255);
@@ -891,24 +797,24 @@ function publicApprovalParams(method: string, toolName: string, input: Record<st
     try { preview = JSON.stringify(input, null, 2); } catch { preview = "Tool input could not be displayed."; }
     safe.input = preview.length > 20_000 ? `${preview.slice(0, 20_000)}\n…` : preview;
   }
-  safe.sessionGrants = sessionUpdates.flatMap(update => update.type === "addRules" ? update.rules.map(rule => rule.ruleContent ? `${rule.toolName}(${rule.ruleContent})` : rule.toolName) : []);
-  safe.decisionOptions = approvalChoices({ method, sessionUpdates } as PendingApproval).map(({ token, label, tone, description }) => ({ token, label, tone, description }));
+  safe.sessionGrants = request.sessionGrants;
+  safe.decisionOptions = approvalChoices({ method, sessionGrants: request.sessionGrants }).map(({ token, label, tone, description }) => ({ token, label, tone, description }));
   return safe;
 }
 
-function approvalChoices(pending: Pick<PendingApproval, "method" | "sessionUpdates">): ApprovalChoice[] {
+function approvalChoices(pending: Pick<PendingApproval, "method" | "sessionGrants">): ApprovalChoice[] {
   if (pending.method === "claude/askUserQuestion") return [
     { token: "cancel", label: "Dismiss", tone: "danger", granted: false },
     { token: "accept", label: "Submit answers", tone: "primary", granted: true },
   ];
   return [
     { token: "decline", label: "Decline", tone: "danger", granted: false },
-    ...(pending.sessionUpdates.length ? [{ token: "acceptForSession", label: "Allow for this conversation", tone: "secondary" as const, description: "Also allow matching requests until the conversation's service process restarts.", granted: true }] : []),
+    ...(pending.sessionGrants.length ? [{ token: "acceptForSession", label: "Allow for this conversation", tone: "secondary" as const, description: "Also allow matching requests until the conversation's service process restarts.", granted: true }] : []),
     { token: "accept", label: "Allow once", tone: "primary", granted: true },
   ];
 }
 
-function permissionResult(pending: PendingApproval, decision: string, response: unknown): PermissionResult {
+function permissionResult(pending: PendingApproval, decision: string, response: unknown): PermissionDecision {
   if (pending.method === "claude/askUserQuestion") {
     if (decision !== "accept") return { behavior: "deny", message: "The user dismissed the question without answering." };
     if (!response || typeof response !== "object" || Array.isArray(response)) throw new HttpError("Answers are required", 400);
@@ -919,29 +825,11 @@ function permissionResult(pending: PendingApproval, decision: string, response: 
       if (!answer || !Array.isArray(answer.answers) || answer.answers.length === 0 || answer.answers.some(value => typeof value !== "string" || !value.trim() || value.length > 10_000)) throw new HttpError("Provide an answer to each question", 400);
       answers[question.question] = (answer.answers as string[]).map(value => value.trim()).join(", ");
     }
-    return { behavior: "allow", updatedInput: { ...pending.input, answers } };
+    return { behavior: "allow", input: { ...pending.input, answers } };
   }
   if (decision === "decline") return { behavior: "deny", message: "The user declined this request. Do not retry it or work around it." };
-  if (decision === "acceptForSession") return { behavior: "allow", updatedInput: pending.input, updatedPermissions: pending.sessionUpdates };
-  return { behavior: "allow", updatedInput: pending.input };
-}
-
-function assistantError(error: string): string {
-  const messages: Record<string, string> = {
-    authentication_failed: "Claude authentication failed for the service account. Sign in to Claude on the server.",
-    oauth_org_not_allowed: "This Claude account's organization does not allow this use.",
-    billing_error: "Claude reported a billing problem for this account.",
-    rate_limit: "Claude's usage limit was reached. Try again after the limit resets.",
-    overloaded: "Claude is temporarily overloaded.",
-    max_output_tokens: "Claude reached its maximum output length.",
-  };
-  return messages[error] ?? `Claude reported an error: ${error}`;
-}
-
-function contextWindow(usage: Record<string, { contextWindow?: number }> | undefined, model: string | null): number | null {
-  const entries = Object.entries(usage ?? {});
-  const preferred = entries.find(([name]) => model && name === model)?.[1]?.contextWindow;
-  return finitePositive(preferred) ?? entries.reduce<number | null>((largest, [, value]) => Math.max(largest ?? 0, finitePositive(value.contextWindow) ?? 0) || largest, null);
+  if (decision === "acceptForSession") return { behavior: "allow", forSession: true };
+  return { behavior: "allow" };
 }
 
 function pageNewestFirst<T>(turns: T[], offset: number): { turns: T[]; nextCursor: string | null } {
@@ -992,6 +880,10 @@ async function realTarget(target: string): Promise<string> {
     catch { const parent = path.dirname(current); if (parent === current) return target; rest.push(path.basename(current)); current = parent; }
   }
 }
+const providerNames: Record<AgentProvider, string> = { claude: "Claude", codex: "Codex" };
+function sessionColumn(provider: AgentProvider): "claude_session_id" | "codex_thread_id" { return provider === "codex" ? "codex_thread_id" : "claude_session_id"; }
+/** The provider session (Claude) or thread (Codex) that a conversation resumes. */
+function sessionIdOf(row: ConversationRow): string | null { return row[sessionColumn(row.provider ?? "codex")]; }
 function isWithin(root: string, target: string): boolean { const relative = path.relative(path.resolve(root), target); return relative !== "" && !relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative); }
 
 function mapConversation(row: ConversationRow): Conversation {
@@ -1079,8 +971,6 @@ function redactStrings(value: unknown, replacements: ReadonlyArray<readonly [str
 }
 
 function continuationTitle(title: string): string { return `Continue: ${title.replace(/^Continue:\s*/i, "")}`.slice(0, 160); }
-function finiteNonNegative(value: unknown): number { return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0; }
-function finitePositive(value: unknown): number | null { return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null; }
 function escapeLike(value: string): string { return value.replace(/[\\%_]/g, match => `\\${match}`); }
 function encodeConversationCursor(updatedAt: string, id: string): string { return Buffer.from(JSON.stringify({ updatedAt, id })).toString("base64url"); }
 function decodeConversationCursor(value?: string): { updatedAt: string; id: string } | null {
